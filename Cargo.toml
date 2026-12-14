@@ -22,11 +22,8 @@ tokio = { version = "1", default-features = false, features = [
 
 atspi = { version = "0.30", features = ["tokio"] }
 
-# niri IPC — version-tracks niri itself, not Rust semver. Pinned to the
-# kiryl/niri PR #4147 commit ("ipc: expose workspace scrolling view position"),
-# which the running niri is built from: the crates.io 26.4.0 release lacks
-# `Workspace::scrolling_view_pos`, which geometry.rs needs to place tiled windows.
-niri-ipc = { git = "https://github.com/kiryl/niri.git", rev = "d26ab5f29df670110a91a7e933a743eeaf611978" }
+# The IPC schema already has tile positions; the compositor must include PR #4711.
+niri-ipc = "=26.4.0"
 
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

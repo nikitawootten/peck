@@ -1,4 +1,4 @@
-use super::{Labeler, Target, ALPHABET};
+use super::ALPHABET;
 
 /// Variable-width labels based on Tridactyl's `hintnames_short`: enumerate
 /// strings over the alphabet in length-then-lexicographic order, skip the
@@ -6,15 +6,10 @@ use super::{Labeler, Target, ALPHABET};
 /// label and instead prefixes the longer labels at the tail of the window,
 /// so the result is prefix-free with the minimal number of demotions:
 /// high-priority targets keep one-key labels until the screen saturates.
-pub struct ShortLabeler;
-
-impl Labeler for ShortLabeler {
-    fn labels(&self, targets: &[Target]) -> Vec<String> {
-        let n = targets.len();
-        let b = ALPHABET.len();
-        let skip = (n.saturating_sub(b)).div_ceil(b - 1);
-        (skip..skip + n).map(nth_label).collect()
-    }
+pub(super) fn labels(n: usize) -> Vec<String> {
+    let b = ALPHABET.len();
+    let skip = (n.saturating_sub(b)).div_ceil(b - 1);
+    (skip..skip + n).map(nth_label).collect()
 }
 
 /// The `i`-th string over [`ALPHABET`] in length-then-lexicographic order:
@@ -39,11 +34,26 @@ fn nth_label(mut i: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hints::testing::check_invariants;
+
+    fn check_invariants(n: usize) -> Vec<String> {
+        let labels = labels(n);
+        assert_eq!(labels.len(), n);
+        for l in &labels {
+            assert!(!l.is_empty());
+        }
+        for (i, a) in labels.iter().enumerate() {
+            for (j, b) in labels.iter().enumerate() {
+                if i != j {
+                    assert!(!b.starts_with(a.as_str()), "{a:?} prefixes {b:?}");
+                }
+            }
+        }
+        labels
+    }
 
     #[test]
     fn matches_uniform_until_alphabet_exhausted() {
-        let labels = check_invariants(&ShortLabeler, ALPHABET.len());
+        let labels = check_invariants(ALPHABET.len());
         assert!(labels.iter().all(|l| l.len() == 1));
         assert_eq!(labels[0].as_bytes(), &ALPHABET[..1]);
     }
@@ -52,7 +62,7 @@ mod tests {
     fn demotes_minimally_when_overflowing() {
         // One over the alphabet: exactly one single-char label is sacrificed
         // (the easiest char becomes the prefix of the two two-char labels).
-        let labels = check_invariants(&ShortLabeler, ALPHABET.len() + 1);
+        let labels = check_invariants(ALPHABET.len() + 1);
         let ones = labels.iter().filter(|l| l.len() == 1).count();
         assert_eq!(ones, ALPHABET.len() - 1);
         assert_eq!(
@@ -66,7 +76,7 @@ mod tests {
 
     #[test]
     fn keeps_short_labels_for_high_priority_targets() {
-        let labels = check_invariants(&ShortLabeler, 100);
+        let labels = check_invariants(100);
         // Lengths are non-decreasing: rank 0 gets the cheapest code.
         assert!(labels.windows(2).all(|w| w[0].len() <= w[1].len()));
         assert_eq!(labels[0].len(), 1);
@@ -88,7 +98,7 @@ mod tests {
             b * b + 1,
             1500,
         ] {
-            check_invariants(&ShortLabeler, n);
+            check_invariants(n);
         }
     }
 }

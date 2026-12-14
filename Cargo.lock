@@ -1048,7 +1048,8 @@ dependencies = [
 [[package]]
 name = "niri-ipc"
 version = "26.4.0"
-source = "git+https://github.com/kiryl/niri.git?rev=d26ab5f29df670110a91a7e933a743eeaf611978#d26ab5f29df670110a91a7e933a743eeaf611978"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a4adbddf4037ce047854d36a60b5bf80a7990b8db2f0a0b9ede7534b0bae09a"
 dependencies = [
  "serde",
  "serde_json",

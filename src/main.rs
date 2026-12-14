@@ -1,9 +1,9 @@
 mod atspi;
+mod compositor;
 mod daemon;
 mod geometry;
 mod hints;
 mod instrument;
-mod niri;
 mod pointer;
 mod session;
 mod ui;
@@ -112,15 +112,12 @@ async fn dump_coords_cmd(session: &Session) -> Result<()> {
     let (geom, located) = session.located_elements().await?;
 
     println!(
-        "window {} ({}) on output {} @ scale {}",
-        geom.window_id,
-        geom.app_id.as_deref().unwrap_or("?"),
-        geom.output_name,
-        geom.scale,
+        "window on output {} @ scale {}",
+        geom.output_name, geom.scale,
     );
     println!(
-        "  output logical origin {:?}, mode {:?}; window content origin (logical) {:?}, size {:?}",
-        geom.output_logical_origin, geom.output_mode, geom.content_origin, geom.window_size,
+        "  output logical size {:?}; window content origin (logical) {:?}, size {:?}",
+        geom.output_logical_size, geom.content_origin, geom.window_size,
     );
     println!(
         "{} located element(s) [output-local physical px]:",

@@ -1,4 +1,4 @@
-use crate::niri::WindowGeometry;
+use crate::compositor::WindowGeometry;
 
 /// A rectangle in output-local physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

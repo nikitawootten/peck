@@ -22,11 +22,6 @@
         src = ./.;
         cargoLock = {
           lockFile = ./Cargo.lock;
-          # niri-ipc is a git dependency (PR #4147); importCargoLock needs its
-          # vendored-source hash.
-          outputHashes = {
-            "niri-ipc-26.4.0" = "sha256-3HxntJA2DNg+L94gbM86uGeJqPPWbSX88CjteOmYV0o=";
-          };
         };
         nativeBuildInputs = nativeBuildInputs pkgs;
         buildInputs = buildInputs pkgs;

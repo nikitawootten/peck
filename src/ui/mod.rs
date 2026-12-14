@@ -8,8 +8,8 @@ use gtk::glib;
 use gtk::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::compositor::WindowGeometry;
 use crate::hints::Hint;
-use crate::niri::WindowGeometry;
 use crate::session::PanelOutcome;
 
 /// Reply slot for a panel-initiated re-scan of the focused window (the

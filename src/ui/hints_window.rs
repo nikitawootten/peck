@@ -11,8 +11,8 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
+use crate::compositor::WindowGeometry;
 use crate::hints::Hint;
-use crate::niri::WindowGeometry;
 
 /// Alpha for the already-typed prefix of a chip label: same colour, faded.
 const TYPED_PREFIX_ALPHA: u16 = u16::MAX / 2;
@@ -95,8 +95,8 @@ impl HintsOverlay {
             window,
             state,
             size: (
-                f64::from(geom.output_mode.0) / geom.scale,
-                f64::from(geom.output_mode.1) / geom.scale,
+                f64::from(geom.output_logical_size.0),
+                f64::from(geom.output_logical_size.1),
             ),
             fixed,
             chips: Rc::new(RefCell::new(Vec::new())),
@@ -330,7 +330,7 @@ fn overlaps(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
     super::overlap_area(a, b) > 0.0
 }
 
-/// Find the GDK monitor whose connector matches a niri output name.
+/// Find the GDK monitor whose connector matches a compositor output name.
 pub(super) fn monitor_for(connector: &str) -> Option<gdk::Monitor> {
     let display = gdk::Display::default()?;
     let monitors = display.monitors();
