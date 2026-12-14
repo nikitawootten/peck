@@ -4,10 +4,10 @@ use atspi::AccessibilityConnection;
 use std::fmt;
 
 use crate::atspi::{action, extents, tree, Element};
+use crate::compositor::{self, Compositor, WindowGeometry};
 use crate::geometry::{self, PhysicalRect};
 use crate::hints::{self, Hint, HintStyle};
 use crate::instrument::Phase;
-use crate::niri::{self, WindowGeometry};
 use crate::pointer::{self, Mode};
 use crate::ui::UiHandle;
 
@@ -67,6 +67,7 @@ impl fmt::Display for Request {
 }
 
 pub struct Session {
+    compositor: Box<dyn Compositor>,
     a11y: AccessibilityConnection,
 }
 
@@ -79,7 +80,10 @@ impl Session {
             .await
             .context("could not connect to the AT-SPI accessibility bus.")?;
 
-        Ok(Self { a11y })
+        Ok(Self {
+            a11y,
+            compositor: compositor::default_backend(),
+        })
     }
 
     /// Resolve the active toplevel frame, erroring when no window is focused
@@ -98,12 +102,14 @@ impl Session {
     }
 
     /// Enumerate actionable elements and resolve each to output-local physical
-    /// coordinates: AT-SPI window-relative extents corrected via niri's
+    /// coordinates: AT-SPI window-relative extents corrected via the compositor's
     /// focused-window geometry.
     pub async fn located_elements(&self) -> Result<(WindowGeometry, Vec<(Element, PhysicalRect)>)> {
         let geom = {
-            let _p = Phase::start("niri");
-            niri::focused_window_geometry().context("failed to resolve focused-window geometry")?
+            let _p = Phase::start("compositor");
+            self.compositor
+                .focused_window_geometry()
+                .context("failed to resolve focused-window geometry")?
         };
         let located = self.located_in(&geom).await?;
         Ok((geom, located))
@@ -125,7 +131,7 @@ impl Session {
     ) -> Result<Vec<(Element, PhysicalRect)>> {
         // Some toolkits (Firefox/Wayland) report window-relative coordinates
         // against their CSD-shadow-inclusive *surface*, so the frame's own
-        // window-relative origin is non-zero (e.g. (20,20)) while niri's window
+        // window-relative origin is non-zero (e.g. (20,20)) while the compositor's window
         // geometry excludes the shadow. Subtract the frame origin from every
         // element so both agree on "window-relative". For GTK (frame at (0,0))
         // this is a no-op.
@@ -204,8 +210,10 @@ impl Session {
     /// panel asks for a re-scan over `refetch` when the user releases Ctrl.
     async fn activate_panel(&self, ui: &UiHandle, style: HintStyle) -> Result<Activation> {
         let geom = {
-            let _p = Phase::start("niri");
-            niri::focused_window_geometry().context("failed to resolve focused-window geometry")?
+            let _p = Phase::start("compositor");
+            self.compositor
+                .focused_window_geometry()
+                .context("failed to resolve focused-window geometry")?
         };
         // Resolve the a11y frame once, while the app still holds focus: the
         // panel takes exclusive keyboard focus once mapped, so the app loses

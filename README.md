@@ -11,19 +11,24 @@ Vimium-style mouseless navigation for [Niri](https://github.com/YaLTeR/niri).
 
 ### Niri version
 
-As of writing, Niri does not expose the absolute coordinates of tiled windows, which would make the overlay positioning impossible.
-The currently open pull request [ipc: expose workspace scrolling view position](https://github.com/niri-wm/niri/pull/4147) makes deriving the absolute coordinates of tiled windows possible via the new `scrolling_view_pos` field in the IPC protocol.
+Peck requires Niri with [PR #4711](https://github.com/niri-wm/niri/pull/4711)
+(merged November 6, 2026), which exposes `tile_pos_in_workspace_view` for tiled windows.
+As of writing, Niri has not released a stable version containing this change.
 
-If you are on NixOS, you can switch to this fork using the following override:
+If you are on NixOS, you can switch to the required version using the following override:
 ```nix
-pkgs.niri.overrideAttrs (_: {
+pkgs.niri.overrideAttrs (old: {
   src = pkgs.fetchFromGitHub {
-    owner = "kiryl";
+    owner = "niri-wm";
     repo = "niri";
-    rev = "d26ab5f29df670110a91a7e933a743eeaf611978";
-    hash = "sha256-3HxntJA2DNg+L94gbM86uGeJqPPWbSX88CjteOmYV0o=";
+    rev = "e7a92816d832811f454f507b0afd31cd17938e48";
+    hash = "sha256-UFfR2mD8YiLZM3Kr4RiUPh4OJa8FVIGxxnvChYQygUA=";
   };
-});
+  cargoHash = "sha256-rLVTigIUf8rxn25bVdjVyOqPPjBq8KpKINoXQ/gFYxI=";
+  env = old.env // {
+    NIRI_BUILD_COMMIT = "e7a92816d832811f454f507b0afd31cd17938e48";
+  };
+})
 ```
 
 ### Accessibility

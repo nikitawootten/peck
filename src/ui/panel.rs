@@ -14,8 +14,8 @@ use wayland_client::protocol::wl_pointer::Axis;
 
 use super::hints_window::{monitor_for, HintsOverlay};
 use super::overlap_area;
+use crate::compositor::WindowGeometry;
 use crate::hints::Hint;
-use crate::niri::WindowGeometry;
 use crate::pointer::{VirtualPointer, BTN_LEFT, BTN_RIGHT};
 use crate::session::PanelOutcome;
 
@@ -528,7 +528,6 @@ pub async fn run(
 ) -> Result<PanelOutcome> {
     super::ensure_css();
 
-    let scale = geom.scale;
     let vp = VirtualPointer::new(geom)?;
 
     let items = items_from(&hints);
@@ -541,8 +540,8 @@ pub async fn run(
         f64::from(geom.window_size.1),
     );
     let out = (
-        f64::from(geom.output_mode.0) / scale,
-        f64::from(geom.output_mode.1) / scale,
+        f64::from(geom.output_logical_size.0),
+        f64::from(geom.output_logical_size.1),
     );
     let win_center_phys =
         crate::geometry::correct((0, 0, geom.window_size.0, geom.window_size.1), geom).center();

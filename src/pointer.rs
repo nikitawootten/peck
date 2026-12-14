@@ -20,8 +20,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
+use crate::compositor::{WindowGeometry, POINTER_EXTENT};
 use crate::instrument::Phase;
-use crate::niri::WindowGeometry;
 
 /// Linux input event codes for the mouse buttons.
 pub const BTN_LEFT: u32 = 0x110;
@@ -71,8 +71,7 @@ pub struct VirtualPointer {
     queue: EventQueue<Pointer>,
     state: Pointer,
     pointer: ZwlrVirtualPointerV1,
-    /// Output physical mode size, the coordinate space of `motion_absolute`.
-    extent: (u32, u32),
+    geometry: WindowGeometry,
     /// Epoch for the millisecond timestamps input events carry.
     epoch: Instant,
 }
@@ -81,6 +80,14 @@ impl VirtualPointer {
     /// Connect and create a virtual pointer targeting `geom`'s output.
     pub fn new(geom: &WindowGeometry) -> Result<Self> {
         let _p = Phase::start("virtual-pointer");
+
+        anyhow::ensure!(
+            geom.output_logical_size.0 > 0
+                && geom.output_logical_size.1 > 0
+                && geom.scale.is_finite()
+                && geom.scale > 0.0,
+            "output has invalid dimensions or scale"
+        );
 
         let conn =
             Connection::connect_to_env().context("failed to connect to the Wayland display")?;
@@ -136,7 +143,7 @@ impl VirtualPointer {
             queue,
             state,
             pointer,
-            extent: (u32::from(geom.output_mode.0), u32::from(geom.output_mode.1)),
+            geometry: geom.clone(),
             epoch: Instant::now(),
         })
     }
@@ -153,10 +160,9 @@ impl VirtualPointer {
 
     /// Move the cursor to output-local physical `(x, y)`, clamped on-output.
     pub fn warp(&self, x: i32, y: i32) -> Result<()> {
-        let (xe, ye) = self.extent;
-        let xc = x.clamp(0, xe.saturating_sub(1) as i32) as u32;
-        let yc = y.clamp(0, ye.saturating_sub(1) as i32) as u32;
-        self.pointer.motion_absolute(self.now_ms(), xc, yc, xe, ye);
+        let (x, y) = self.geometry.pointer_position((x, y));
+        self.pointer
+            .motion_absolute(self.now_ms(), x, y, POINTER_EXTENT, POINTER_EXTENT);
         self.pointer.frame();
         self.flush()
     }
