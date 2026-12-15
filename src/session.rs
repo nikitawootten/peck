@@ -4,7 +4,7 @@ use atspi::AccessibilityConnection;
 use std::fmt;
 
 use crate::atspi::{action, extents, tree, Element};
-use crate::compositor::{self, Compositor, WindowGeometry};
+use crate::compositor::{self, Backend, Compositor, WindowGeometry};
 use crate::geometry::{self, PhysicalRect};
 use crate::hints::{self, Hint, HintStyle};
 use crate::instrument::Phase;
@@ -73,17 +73,18 @@ pub struct Session {
 
 impl Session {
     /// Connect to the accessibility bus and verify accessibility is enabled.
-    pub async fn new() -> Result<Self> {
+    pub async fn new(backend: Option<Backend>) -> Result<Self> {
         let _p = Phase::start("connect");
+        let compositor = match backend {
+            Some(backend) => backend.create(),
+            None => compositor::default_backend()?,
+        };
 
         let a11y = AccessibilityConnection::new()
             .await
             .context("could not connect to the AT-SPI accessibility bus.")?;
 
-        Ok(Self {
-            a11y,
-            compositor: compositor::default_backend(),
-        })
+        Ok(Self { a11y, compositor })
     }
 
     /// Resolve the active toplevel frame, erroring when no window is focused

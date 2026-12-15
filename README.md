@@ -1,6 +1,7 @@
 # peck
 
-Vimium-style mouseless navigation for [Niri](https://github.com/YaLTeR/niri).
+Vimium-style mouseless navigation for [Niri](https://github.com/YaLTeR/niri)
+and [Umbriel](https://docs.noctalia.dev/umbriel/).
 
 > [!IMPORTANT]
 > This is experimental software. Expect things to break.
@@ -48,7 +49,9 @@ dconf.settings."org/gnome/desktop/interface".toolkit-accessibility = true;
 
 `peck daemon` runs a persistent background process.
 `peck activate` triggers a single activation against the currently focused window.
-Run the daemon at startup and bind `activate` to your preferred keybind in your Niri config:
+Run the daemon at startup and bind `activate` to your preferred keybind.
+
+### Niri
 
 ```kdl
 spawn-at-startup "peck" "daemon"
@@ -57,6 +60,18 @@ binds {
     Mod+Shift+Space { spawn "peck" "activate"; }
 }
 ```
+
+### Umbriel
+
+```toml
+[general]
+autostart = ["peck daemon"]
+
+[keybinds]
+"Mod+Shift+Space" = { action = "spawn peck activate", repeat = false }
+```
+
+### Activation modes
 
 The `--mode` flag can be used to specify the action that should be taken on selection.
 This includes:

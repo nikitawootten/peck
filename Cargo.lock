@@ -1137,6 +1137,8 @@ dependencies = [
  "gtk4-layer-shell",
  "niri-ipc",
  "nucleo-matcher",
+ "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "tokio",
  "tracing",

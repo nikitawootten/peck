@@ -1,7 +1,9 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
+use clap::ValueEnum;
 
 mod niri;
 mod transform;
+mod umbriel;
 
 use transform::OutputTransform;
 
@@ -10,11 +12,42 @@ pub const POINTER_EXTENT: u32 = 1 << 24;
 
 /// Supplies client geometry.
 pub trait Compositor: Send + Sync {
+    /// Verify that the backend can communicate with its compositor.
+    fn probe_availability(&self) -> Result<()>;
     fn focused_window_geometry(&self) -> Result<WindowGeometry>;
 }
 
-pub fn default_backend() -> Box<dyn Compositor> {
-    Box::new(niri::Niri)
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Backend {
+    Umbriel,
+    Niri,
+}
+
+impl Backend {
+    pub fn create(self) -> Box<dyn Compositor> {
+        match self {
+            Self::Umbriel => Box::new(umbriel::Umbriel),
+            Self::Niri => Box::new(niri::Niri),
+        }
+    }
+}
+
+pub fn default_backend() -> Result<Box<dyn Compositor>> {
+    let mut failures = Vec::new();
+    for &kind in Backend::value_variants() {
+        let backend = kind.create();
+        match backend.probe_availability() {
+            Ok(()) => return Ok(backend),
+            Err(error) => {
+                let name = kind.to_possible_value().expect("backend has a CLI name");
+                failures.push(format!("  {}: {error:#}", name.get_name()));
+            }
+        }
+    }
+    bail!(
+        "no usable compositor backend found\n{}",
+        failures.join("\n")
+    )
 }
 
 /// Resolved geometry for the focused window

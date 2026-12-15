@@ -12,6 +12,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use atspi::tree::is_actionable;
+use compositor::Backend;
 use hints::HintStyle;
 use session::{Request, Session};
 
@@ -19,9 +20,13 @@ use session::{Request, Session};
 #[command(
     name = "peck",
     version,
-    about = "Vimium-style mouseless navigation for Niri"
+    about = "Vimium-style mouseless navigation for Niri and Umbriel"
 )]
 struct Cli {
+    /// Override compositor detection for commands that open a session.
+    #[arg(long, global = true, value_enum)]
+    compositor: Option<Backend>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -66,19 +71,30 @@ enum Command {
 
 fn main() -> Result<()> {
     instrument::init();
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Daemon => ui::run(|ui| async move { daemon::run(ui).await }),
+    let Cli {
+        compositor,
+        command,
+    } = Cli::parse();
+    match command {
+        Command::Daemon => ui::run(move |ui| async move { daemon::run(ui, compositor).await }),
         Command::Oneshot { mode, hints } => ui::run(move |ui| async move {
-            let session = Session::new().await?;
+            let session = Session::new(compositor).await?;
             println!("{}", session.activate(&ui, mode, hints).await?);
             Ok(())
         }),
-        Command::Activate { mode, hints } => block_on(daemon::activate(mode, hints)),
-        Command::DumpTree { all } => {
-            block_on(async { dump_tree_cmd(&Session::new().await?, all).await })
+        Command::Activate { mode, hints } => {
+            anyhow::ensure!(
+                compositor.is_none(),
+                "cannot specify compositor on peck activate"
+            );
+            block_on(daemon::activate(mode, hints))
         }
-        Command::DumpCoords => block_on(async { dump_coords_cmd(&Session::new().await?).await }),
+        Command::DumpTree { all } => {
+            block_on(async { dump_tree_cmd(&Session::new(compositor).await?, all).await })
+        }
+        Command::DumpCoords => {
+            block_on(async { dump_coords_cmd(&Session::new(compositor).await?).await })
+        }
     }
 }
 
