@@ -1,5 +1,5 @@
 {
-  description = "peck: Vimium-style mouseless navigation for Niri";
+  description = "peck: Vimium-style mouseless navigation for Niri and Umbriel";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

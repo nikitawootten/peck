@@ -6,6 +6,7 @@ use clap::ValueEnum;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::compositor::Backend;
 use crate::hints::HintStyle;
 use crate::session::{Request, Session};
 use crate::ui::UiHandle;
@@ -19,8 +20,8 @@ fn socket_path() -> PathBuf {
 }
 
 /// Bind the socket and serve activations until interrupted.
-pub async fn run(ui: UiHandle) -> Result<()> {
-    let session = Session::new().await?;
+pub async fn run(ui: UiHandle, backend: Option<Backend>) -> Result<()> {
+    let session = Session::new(backend).await?;
     let path = socket_path();
 
     bind_fresh(&path).await?;

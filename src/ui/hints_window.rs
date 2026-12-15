@@ -222,7 +222,7 @@ impl HintsOverlay {
                     (r.h as f64 / s).round() as i32,
                 );
                 self.fixed
-                    .move_(&self.outline, r.x as f64 / s - 2.0, r.y as f64 / s - 2.0);
+                    .move_(&self.outline, r.x as f64 / s, r.y as f64 / s);
                 self.outline.set_visible(true);
             }
             None => self.outline.set_visible(false),

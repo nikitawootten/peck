@@ -15,6 +15,13 @@ fn request(req: Request) -> Result<Response> {
 }
 
 impl Compositor for Niri {
+    fn probe_availability(&self) -> Result<()> {
+        match request(Request::Version)? {
+            Response::Version(_) => Ok(()),
+            other => Err(anyhow!("unexpected niri response to Version: {other:?}")),
+        }
+    }
+
     /// Resolve the focused window's geometry.
     fn focused_window_geometry(&self) -> Result<WindowGeometry> {
         let window = match request(Request::FocusedWindow)? {
