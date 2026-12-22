@@ -72,13 +72,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Connect to the accessibility bus and verify accessibility is enabled.
+    /// Try to enable session accessibility before connecting to the AT-SPI bus.
     pub async fn new(backend: Option<Backend>) -> Result<Self> {
         let _p = Phase::start("connect");
         let compositor = match backend {
             Some(backend) => backend.create(),
             None => compositor::default_backend()?,
         };
+
+        if let Err(error) = atspi::connection::set_session_accessibility(true).await {
+            tracing::warn!(%error, "could not enable session accessibility");
+        }
 
         let a11y = AccessibilityConnection::new()
             .await
