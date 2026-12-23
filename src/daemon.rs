@@ -24,15 +24,30 @@ pub async fn run(ui: UiHandle, backend: Option<Backend>) -> Result<()> {
     let session = Session::new(backend).await?;
     let path = socket_path();
 
-    bind_fresh(&path).await?;
-    let listener = UnixListener::bind(&path)
-        .with_context(|| format!("failed to bind peck socket at {}", path.display()))?;
+    let socket = DaemonSocket::bind(&path).await?;
     tracing::info!(socket = %path.display(), "peck daemon ready; bind `peck activate` to a key");
 
-    let result = serve(&listener, |stream| handle(&session, &ui, stream)).await;
+    serve(&socket.listener, |stream| handle(&session, &ui, stream)).await
+}
 
-    let _ = std::fs::remove_file(&path);
-    result
+struct DaemonSocket<'a> {
+    listener: UnixListener,
+    path: &'a Path,
+}
+
+impl<'a> DaemonSocket<'a> {
+    async fn bind(path: &'a Path) -> Result<Self> {
+        bind_fresh(path).await?;
+        let listener = UnixListener::bind(path)
+            .with_context(|| format!("failed to bind peck socket at {}", path.display()))?;
+        Ok(Self { listener, path })
+    }
+}
+
+impl Drop for DaemonSocket<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.path);
+    }
 }
 
 /// Accept connections and run one activation at a time.
@@ -222,6 +237,15 @@ mod tests {
             parse_request(b"nonsense nonsense\n"),
             (Request::default(), HintStyle::default())
         );
+    }
+
+    #[tokio::test]
+    async fn socket_exists_until_listener_is_dropped() {
+        let path = std::env::temp_dir().join(format!("peck-lifetime-{}.sock", std::process::id()));
+        let socket = DaemonSocket::bind(&path).await.unwrap();
+        UnixStream::connect(&path).await.unwrap();
+        drop(socket);
+        assert!(!path.exists());
     }
 
     /// While one activation is in flight, a second connection must be refused

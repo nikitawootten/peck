@@ -1,340 +1,253 @@
-//! Fullscreen hint overlay: a transparent, click-through `Layer::Overlay`
-//! window placing hint-chip widgets over the focused window's actionable
-//! elements.
-
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Duration;
-
 use anyhow::Result;
-use gtk::prelude::*;
-use gtk::{gdk, glib, pango};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use gpui::{
+    div, prelude::*, px, rgb, App, AsyncApp, AvailableSpace, Context, Div, FocusHandle, FontWeight,
+    HighlightStyle, KeyDownEvent, Size, StyledText, Window,
+};
+use gpui_component::ActiveTheme;
+use tokio::sync::oneshot;
 
-use crate::compositor::WindowGeometry;
-use crate::hints::Hint;
+use crate::{compositor::WindowGeometry, hints::Hint};
 
-/// Alpha for the already-typed prefix of a chip label: same colour, faded.
-const TYPED_PREFIX_ALPHA: u16 = u16::MAX / 2;
+use super::{close_overlay, open_overlay, overlap_area};
 
-pub struct State {
+pub(super) type Rect = (f64, f64, f64, f64);
+
+pub(super) struct HintLayer {
     pub hints: Vec<Hint>,
-    /// Physical→logical divisor for hint rects.
-    pub scale: f64,
-    /// Chips are shown only for labels starting with this prefix.
-    pub typed: String,
-    /// Index into `hints` whose element is outlined (green) as selected.
-    pub selected: Option<usize>,
-    /// Index whose hint label has been typed out (cyan chip).
-    pub hint_match: Option<usize>,
-    /// Hide all chips/outlines (panel mode: positions stale after a scroll).
-    pub hidden: bool,
-    /// Logical rect chips must not overlap (the panel), if any.
-    pub avoid: Option<(f64, f64, f64, f64)>,
+    scale: f64,
+    pub(super) output: (f64, f64),
 }
 
-#[derive(Clone)]
-pub struct HintsOverlay {
-    pub window: gtk::Window,
-    pub state: Rc<RefCell<State>>,
-    size: (f64, f64),
-    fixed: gtk::Fixed,
-    chips: Rc<RefCell<Vec<gtk::Label>>>,
-    /// .peck-outline` border around the selected element.
-    outline: gtk::Box,
-}
-
-impl HintsOverlay {
-    /// Create (but do not present) the overlay on the focused window's output.
-    pub fn new(geom: &WindowGeometry, hints: Vec<Hint>, keyboard: KeyboardMode) -> Result<Self> {
-        // Chips are measured (for placement) before the first map, so the
-        // CSS that sizes them must be installed up front.
-        super::ensure_css();
-
-        let state = Rc::new(RefCell::new(State {
+impl HintLayer {
+    pub fn new(geom: &WindowGeometry, hints: Vec<Hint>) -> Self {
+        Self {
             hints,
             scale: geom.scale,
-            typed: String::new(),
-            selected: None,
-            hint_match: None,
-            hidden: false,
-            avoid: None,
-        }));
-
-        let window = gtk::Window::new();
-        window.add_css_class("peck-hints");
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-            window.set_anchor(edge, true);
-        }
-        // Cover the whole output, ignoring other layers' exclusive zones.
-        window.set_exclusive_zone(-1);
-        window.set_namespace(Some("peck-hints"));
-        window.set_keyboard_mode(keyboard);
-        if let Some(monitor) = monitor_for(&geom.output_name) {
-            window.set_monitor(Some(&monitor));
-        } else {
-            tracing::warn!(
-                output = %geom.output_name,
-                "focused output not found among GDK monitors; using the default"
-            );
-        }
-
-        let fixed = gtk::Fixed::new();
-        window.set_child(Some(&fixed));
-
-        // Pointer events pass through to the app underneath.
-        super::click_through(&window);
-
-        let outline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        outline.add_css_class("peck-outline");
-        outline.set_visible(false);
-
-        let this = Self {
-            window,
-            state,
-            size: (
+            output: (
                 f64::from(geom.output_logical_size.0),
                 f64::from(geom.output_logical_size.1),
             ),
-            fixed,
-            chips: Rc::new(RefCell::new(Vec::new())),
-            outline,
-        };
-        this.rebuild_chips();
-        this.sync();
-        Ok(this)
+        }
     }
 
-    /// Replace the hint set (after a re-scan), rebuilding the chip widgets.
-    pub fn set_hints(&self, hints: Vec<Hint>) {
-        self.state.borrow_mut().hints = hints;
-        self.rebuild_chips();
-        self.sync();
+    fn chip_box(&self, hint: &Hint, chip: Div, window: &mut Window, cx: &mut App) -> Rect {
+        let size = chip.into_any_element().layout_as_root(
+            Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::MaxContent,
+            },
+            window,
+            cx,
+        );
+        (
+            f64::from(hint.rect.x) / self.scale,
+            f64::from(hint.rect.y) / self.scale,
+            f64::from(f32::from(size.width)),
+            f64::from(f32::from(size.height)),
+        )
     }
 
-    /// One label per hint; the outline is re-added last to stay on top,
-    /// matching the old paint order.
-    fn rebuild_chips(&self) {
-        let mut chips = self.chips.borrow_mut();
-        for chip in chips.drain(..) {
-            self.fixed.remove(&chip);
-        }
-        if self.outline.parent().is_some() {
-            self.fixed.remove(&self.outline);
-        }
-        for hint in &self.state.borrow().hints {
-            let chip = gtk::Label::new(Some(hint.label.as_str()));
-            chip.add_css_class("peck-chip");
-            chip.add_css_class("peck-chip-overlay");
-            self.fixed.put(&chip, 0.0, 0.0);
-            chips.push(chip);
-        }
-        self.fixed.put(&self.outline, 0.0, 0.0);
-    }
-
-    /// The chips' boxes (logical px) anchored at their elements, pre-nudge —
-    /// placement scoring input for the panel.
-    pub fn chip_boxes(&self) -> Vec<(f64, f64, f64, f64)> {
-        let st = self.state.borrow();
-        let chips = self.chips.borrow();
-        st.hints
+    pub fn chip_boxes(&self, window: &mut Window, cx: &mut App) -> Vec<Rect> {
+        self.hints
             .iter()
-            .zip(chips.iter())
-            .map(|(hint, chip)| {
-                let (w, h) = natural_size(chip);
-                (
-                    hint.rect.x as f64 / st.scale,
-                    hint.rect.y as f64 / st.scale,
-                    w,
-                    h,
-                )
-            })
+            .map(|hint| self.chip_box(hint, chip(&hint.label, 0, false, cx), window, cx))
             .collect()
     }
 
-    /// Bring the widgets in line with [`State`]: filter chips by the typed
-    /// prefix (rendering the prefix faded), recolour a typed-out chip, place
-    /// chips avoiding each other and the panel, and outline the selection.
-    pub fn sync(&self) {
-        let st = self.state.borrow();
-        let chips = self.chips.borrow();
+    pub fn render(
+        &self,
+        prefix: &str,
+        selected: Option<usize>,
+        matched: Option<usize>,
+        avoid: Option<Rect>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let mut placed: Vec<_> = avoid.into_iter().collect();
+        let mut layer = div().absolute().top_0().left_0().size_full();
 
-        let (width, height) = self.size;
-        let mut placed: Vec<(f64, f64, f64, f64)> = st.avoid.into_iter().collect();
-        for (i, (hint, chip)) in st.hints.iter().zip(chips.iter()).enumerate() {
-            // Filter: only labels still matching the typed prefix are shown
-            if st.hidden || !hint.label.starts_with(&st.typed) {
-                chip.set_visible(false);
+        for (index, hint) in self.hints.iter().enumerate() {
+            if !hint.label.starts_with(prefix) {
                 continue;
             }
-            chip.set_visible(true);
 
-            // Fade the already-typed prefix
-            if st.typed.is_empty() {
-                chip.set_attributes(None);
-            } else {
-                let attrs = pango::AttrList::new();
-                let mut dim = pango::AttrInt::new_foreground_alpha(TYPED_PREFIX_ALPHA);
-                dim.set_end_index(st.typed.len() as u32);
-                attrs.insert(dim);
-                chip.set_attributes(Some(&attrs));
-            }
-
-            if st.hint_match == Some(i) {
-                chip.add_css_class("peck-chip-selected");
-            } else {
-                chip.remove_css_class("peck-chip-selected");
-            }
-
-            // Anchor at the element's top-left; if a neighbour's chip (or the
-            // panel) is in the way, slide to the top-right (chip's right edge
-            // on the element's right edge) before nudging down a row, so two
-            // side-by-side elements keep both chips on the top line.
-            let (bw, bh) = natural_size(chip);
-            let max_x = (width - bw).max(0.0);
-            let left = (hint.rect.x as f64 / st.scale).clamp(0.0, max_x);
-            let right = ((hint.rect.x + hint.rect.w) as f64 / st.scale - bw).clamp(0.0, max_x);
-            let mut bx = left;
-            let mut by = (hint.rect.y as f64 / st.scale).clamp(0.0, (height - bh).max(0.0));
+            let is_match = matched == Some(index);
+            let (x, y, width, height) = self.chip_box(
+                hint,
+                chip(&hint.label, prefix.len(), is_match, cx),
+                window,
+                cx,
+            );
+            let max_x = (self.output.0 - width).max(0.);
+            let max_y = (self.output.1 - height).max(0.);
+            let left = x.clamp(0., max_x);
+            let right = (x + f64::from(hint.rect.w) / self.scale - width).clamp(0., max_x);
+            let mut top = y.clamp(0., max_y);
+            let mut chosen = left;
             'place: for _ in 0..16 {
                 for x in [left, right] {
-                    if !placed.iter().any(|r| overlaps((x, by, bw, bh), *r)) {
-                        bx = x;
+                    if !placed
+                        .iter()
+                        .any(|&other| overlap_area((x, top, width, height), other) > 0.)
+                    {
+                        chosen = x;
                         break 'place;
                     }
                 }
-                by = (by + bh).min((height - bh).max(0.0));
+                top = (top + height).min(max_y);
             }
-            self.fixed.move_(chip, bx, by);
-            placed.push((bx, by, bw, bh));
+
+            placed.push((chosen, top, width, height));
+            layer = layer.child(
+                chip(&hint.label, prefix.len(), is_match, cx)
+                    .absolute()
+                    .left(px(chosen as f32))
+                    .top(px(top as f32))
+                    .w(px(width as f32))
+                    .h(px(height as f32)),
+            );
         }
 
-        // Outline the selected element's rect
-        let selected = (!st.hidden).then_some(st.selected).flatten();
-        match selected.and_then(|i| st.hints.get(i)) {
-            Some(hint) => {
-                let r = &hint.rect;
-                let s = st.scale;
-                self.outline.set_size_request(
-                    (r.w as f64 / s).round() as i32,
-                    (r.h as f64 / s).round() as i32,
-                );
-                self.fixed
-                    .move_(&self.outline, r.x as f64 / s, r.y as f64 / s);
-                self.outline.set_visible(true);
-            }
-            None => self.outline.set_visible(false),
+        if let Some(hint) = selected.and_then(|index| self.hints.get(index)) {
+            let r = &hint.rect;
+            layer = layer.child(
+                at((
+                    f64::from(r.x) / self.scale,
+                    f64::from(r.y) / self.scale,
+                    f64::from(r.w) / self.scale,
+                    f64::from(r.h) / self.scale,
+                ))
+                .border_2()
+                .border_color(rgb(0x38d96e)),
+            );
         }
-    }
-
-    /// Hide the overlay and wait until the compositor has processed the unmap,
-    /// so a synthetic gesture or AT-SPI action lands on the real surface with
-    /// keyboard focus restored to the app.
-    pub async fn dismiss(self) {
-        self.window.set_visible(false);
-        // Let GTK flush the unmap commit, then sync with the server.
-        glib::timeout_future(Duration::from_millis(15)).await;
-        if let Some(display) = gdk::Display::default() {
-            display.sync();
-        }
-        self.window.destroy();
+        layer
     }
 }
 
-/// Show hint labels and read the keyboard: the user types a label to filter
-/// and select a target. Returns the selected hint, or `None` on Esc.
-pub async fn select(geom: &WindowGeometry, hints: Vec<Hint>) -> Result<Option<Hint>> {
-    let overlay = HintsOverlay::new(geom, hints, KeyboardMode::Exclusive)?;
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Option<usize>>(1);
+fn chip(label: &str, prefix_len: usize, matched: bool, cx: &App) -> Div {
+    let mut text = StyledText::new(label.to_owned());
+    if prefix_len != 0 {
+        text = text.with_highlights([(
+            0..prefix_len,
+            HighlightStyle {
+                fade_out: Some(0.6),
+                ..Default::default()
+            },
+        )]);
+    }
 
-    let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed({
-        let overlay = overlay.clone();
-        move |_, keyval, _, _| {
-            // Bind first: the RefMut must drop before sync() re-borrows.
-            let outcome = handle_gesture_key(&mut overlay.state.borrow_mut(), keyval);
-            match outcome {
-                KeyOutcome::Pending => {}
-                KeyOutcome::Redraw => overlay.sync(),
-                KeyOutcome::Finished(sel) => {
-                    let _ = done_tx.try_send(sel);
+    div()
+        .flex()
+        .justify_center()
+        .items_center()
+        .px(px(3.))
+        .py(px(1.))
+        .font_family(cx.theme().mono_font_family.clone())
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(11.))
+        .line_height(px(13.))
+        .text_color(rgb(0x101010))
+        .whitespace_nowrap()
+        .border_1()
+        .border_color(rgb(0x101010))
+        .rounded(px(4.))
+        .bg(rgb(if matched { 0x00e6ff } else { 0xffc800 }))
+        .child(text)
+}
+
+pub(super) fn at((x, y, width, height): Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(x as f32))
+        .top(px(y as f32))
+        .w(px(width as f32))
+        .h(px(height as f32))
+}
+
+struct Gesture {
+    layer: HintLayer,
+    typed: String,
+    focus: FocusHandle,
+    done: Option<oneshot::Sender<Option<Hint>>>,
+}
+
+impl Gesture {
+    fn finish(&mut self, hint: Option<Hint>) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(hint);
+        }
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "escape" => self.finish(None),
+            "backspace" => {
+                self.typed.pop();
+                cx.notify();
+            }
+            key => {
+                let Some(ch) = key
+                    .chars()
+                    .next()
+                    .filter(|c| key.len() == 1 && c.is_ascii_alphanumeric())
+                else {
+                    return;
+                };
+                self.typed.push(ch.to_ascii_lowercase());
+                let mut matches = self
+                    .layer
+                    .hints
+                    .iter()
+                    .filter(|hint| hint.label.starts_with(&self.typed));
+                match (matches.next(), matches.next()) {
+                    (Some(hint), None) => self.finish(Some(hint.clone())),
+                    (None, _) => {
+                        self.typed.pop();
+                    }
+                    _ => cx.notify(),
                 }
             }
-            // Exclusive keyboard: the overlay owns every key while mapped.
-            glib::Propagation::Stop
-        }
-    });
-    overlay.window.add_controller(keys);
-    overlay.window.present();
-
-    let selected = done_rx.recv().await.flatten();
-    let hint = selected.map(|i| overlay.state.borrow().hints[i].clone());
-    overlay.dismiss().await;
-    Ok(hint)
-}
-
-enum KeyOutcome {
-    Pending,
-    Redraw,
-    Finished(Option<usize>),
-}
-
-/// Gesture-mode key semantics: Esc cancels, Backspace pops, a printable char
-/// narrows the prefix (0 matches → ignored, 1 → selected, n → redraw).
-fn handle_gesture_key(state: &mut State, keyval: gdk::Key) -> KeyOutcome {
-    match keyval {
-        gdk::Key::Escape => KeyOutcome::Finished(None),
-        gdk::Key::BackSpace => {
-            if state.typed.pop().is_some() {
-                KeyOutcome::Redraw
-            } else {
-                KeyOutcome::Pending
-            }
-        }
-        _ => {
-            let Some(ch) = keyval.to_unicode().filter(|c| c.is_ascii_alphanumeric()) else {
-                return KeyOutcome::Pending;
-            };
-            let candidate = format!("{}{}", state.typed, ch.to_ascii_lowercase());
-            let matches: Vec<usize> = state
-                .hints
-                .iter()
-                .enumerate()
-                .filter(|(_, h)| h.label.starts_with(&candidate))
-                .map(|(i, _)| i)
-                .collect();
-            match matches.as_slice() {
-                // No target starts with this prefix — ignore the keystroke.
-                [] => KeyOutcome::Pending,
-                // Unambiguous: select it (uniform-width labels are prefix-free).
-                [only] => KeyOutcome::Finished(Some(*only)),
-                _ => {
-                    state.typed = candidate;
-                    KeyOutcome::Redraw
-                }
-            }
         }
     }
 }
 
-/// A label's natural size, CSS padding/border included, logical px.
-fn natural_size(label: &gtk::Label) -> (f64, f64) {
-    let (_, w, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
-    let (_, h, _, _) = label.measure(gtk::Orientation::Vertical, w);
-    (f64::from(w), f64::from(h))
+impl Render for Gesture {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(self.layer.render(&self.typed, None, None, None, window, cx))
+    }
 }
 
-fn overlaps(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
-    super::overlap_area(a, b) > 0.0
-}
-
-/// Find the GDK monitor whose connector matches a compositor output name.
-pub(super) fn monitor_for(connector: &str) -> Option<gdk::Monitor> {
-    let display = gdk::Display::default()?;
-    let monitors = display.monitors();
-    (0..monitors.n_items())
-        .filter_map(|i| monitors.item(i)?.downcast::<gdk::Monitor>().ok())
-        .find(|m| m.connector().as_deref() == Some(connector))
+pub async fn select(
+    cx: &mut AsyncApp,
+    geom: &WindowGeometry,
+    hints: Vec<Hint>,
+) -> Result<Option<Hint>> {
+    let (done, selected) = oneshot::channel();
+    let layer = HintLayer::new(geom, hints);
+    let window = open_overlay(cx, geom, "peck-hints", move |window, cx| {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Gesture {
+                layer,
+                typed: String::new(),
+                focus,
+                done: Some(done),
+            }
+        })
+    })
+    .await?;
+    match selected.await {
+        Ok(hint) => {
+            close_overlay(cx, window)?;
+            Ok(hint)
+        }
+        Err(_) => Ok(None),
+    }
 }
