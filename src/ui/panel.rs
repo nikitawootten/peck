@@ -1,53 +1,42 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::Result;
-use gtk::prelude::*;
-use gtk::{gdk, glib, pango};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
+use gpui::{
+    div, prelude::*, px, rgb, AsyncApp, Context, Div, Entity, FontWeight, Keystroke, Render,
+    Subscription, Window,
+};
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    kbd::Kbd,
+    ActiveTheme, Theme,
+};
 use tokio::sync::{mpsc, oneshot};
 use wayland_client::protocol::wl_pointer::Axis;
 
-use super::hints_window::{monitor_for, HintsOverlay};
-use super::overlap_area;
+use super::hints_window::{at, HintLayer, Rect};
+use super::results::{Item, Results, Row};
+use super::{close_overlay, open_overlay, overlap_area};
 use crate::compositor::WindowGeometry;
 use crate::hints::Hint;
 use crate::pointer::{VirtualPointer, BTN_LEFT, BTN_RIGHT};
 use crate::session::PanelOutcome;
 
 /// Panel sizing, logical px.
-const PANEL_MIN_W: f64 = 360.0;
+const PANEL_MIN_W: f64 = 540.0;
 const PANEL_MAX_W: f64 = 640.0;
 const MARGIN: f64 = 8.0;
 const MAX_ROWS: usize = 10;
 const ROW_H: f64 = 30.0;
-const INPUT_H: f64 = 46.0;
-const STATUS_H: f64 = 28.0;
+const INPUT_H: f64 = 34.;
+const INPUT_TOP: f64 = 8.;
+const INPUT_BOTTOM: f64 = 4.;
+const CHROME_H: f64 = INPUT_TOP + INPUT_H + INPUT_BOTTOM + 2.;
 
-/// One wheel detent per scroll keypress (libinput convention).
-const SCROLL_STEP: f64 = 15.0;
+const SCROLL_SETTLE: Duration = Duration::from_millis(200);
 /// How long a click waits for a second `Return` to become a double click.
 const GRACE_MS: u64 = 300;
 
-const STATUS_LEGEND: &str = "↵ click · ⌃↵ right-click · ↵↵ double · ⌃ warp · ⌃hjkl scroll · esc";
-const STATUS_GRACE: &str = "↵ again → double-click";
-
-/// The core's view of one target: enough to match, rank, and act on it.
-#[derive(Debug, Clone)]
-pub struct Item {
-    /// Hint label (typing it selects the item).
-    pub label: String,
-    /// Element center, output-local physical px.
-    pub center: (i32, i32),
-    /// Fuzzy-search haystack (element name + role).
-    pub text: String,
-}
-
-/// Non-text keys the GTK shell feeds the core.
+/// Non-text keys the panel feeds the core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelKey {
     Return {
@@ -62,40 +51,39 @@ pub enum PanelKey {
     ScrollRight,
     CtrlPressed,
     CtrlReleased,
+    ScrollReleased,
     /// Any other key press (still disarms a pending Ctrl tap).
     Other,
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// The query entry's text changed.
     Query(String),
     Key(PanelKey),
-    /// The double-click grace timer fired.
     GraceElapsed,
-    /// Fresh items arrived from a re-scan after scrolling.
     NewHints(Vec<Item>),
 }
 
 /// Side effects for the shell to execute, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    /// Selection/filter changed: re-render the list and hint chips.
     Redraw,
     /// Clear the query entry (round-trips as an `Event::Query("")`).
     ClearQuery,
     /// Warp the cursor to output-local physical (x, y).
     Warp(i32, i32),
     /// Click `button` at physical (x, y) (the shell warps there first).
-    Click { button: u32, at: (i32, i32) },
+    Click {
+        button: u32,
+        at: (i32, i32),
+    },
     /// Scroll the focused window (the shell warps to its center first).
-    Scroll { horizontal: bool, amount: f64 },
-    /// Start the double-click grace timer.
+    Scroll {
+        horizontal: bool,
+        amount: i32,
+    },
     ArmGrace,
-    /// Scrolling invalidated the element positions: re-scan the window and
-    /// feed the result back as [`Event::NewHints`].
     Refetch,
-    /// Interaction over.
     Finish(CoreOutcome),
 }
 
@@ -118,17 +106,8 @@ pub enum CoreOutcome {
 
 pub struct PanelCore {
     items: Vec<Item>,
-    matcher: Matcher,
-    /// Entry text, lowercased once at intake (labels and matching are
-    /// case-insensitive).
+    results: Results,
     query: String,
-    /// Items whose hint labels start with the query — shown as their own
-    /// "hints" section above the fuzzy matches. Empty when the query is.
-    label_matches: Vec<usize>,
-    /// Fuzzy-ranked items (all of them when the query is empty), excluding
-    /// anything already in `label_matches`.
-    fuzzy_matches: Vec<usize>,
-    /// Cursor position within the combined (labels, then fuzzy) list.
     cursor: usize,
     /// The item whose hint label the query types out *exactly*, if any —
     /// only then does the hint chip light up.
@@ -138,7 +117,7 @@ pub struct PanelCore {
     /// `Some(target index)` while the double-click grace window is open.
     grace: Option<usize>,
     /// Scrolling has invalidated the element positions: hints are cleared
-    /// and selection disabled until a re-scan (on Ctrl release) lands.
+    /// and selection disabled until a re-scan lands.
     stale: bool,
     /// A re-scan is in flight (between [`Effect::Refetch`] and
     /// [`Event::NewHints`]) — shown in the status line.
@@ -149,13 +128,10 @@ pub struct PanelCore {
 
 impl PanelCore {
     pub fn new(items: Vec<Item>) -> Self {
-        let fuzzy_matches = (0..items.len()).collect();
         Self {
+            results: Results::new(items.len()),
             items,
-            matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
-            label_matches: Vec::new(),
-            fuzzy_matches,
             cursor: 0,
             hint_match: None,
             ctrl_tap_armed: false,
@@ -172,20 +148,7 @@ impl PanelCore {
     pub fn selected(&self) -> Option<usize> {
         self.grace
             .or(self.hint_match)
-            .or_else(|| self.combined(self.cursor))
-    }
-
-    /// Item at `pos` of the combined (labels, then fuzzy) list.
-    fn combined(&self, pos: usize) -> Option<usize> {
-        self.label_matches
-            .iter()
-            .chain(&self.fuzzy_matches)
-            .nth(pos)
-            .copied()
-    }
-
-    fn combined_len(&self) -> usize {
-        self.label_matches.len() + self.fuzzy_matches.len()
+            .or_else(|| self.results.item(self.cursor))
     }
 
     pub fn on_event(&mut self, event: Event) -> Vec<Effect> {
@@ -230,7 +193,9 @@ impl PanelCore {
             Event::GraceElapsed => vec![], // expired timer with no grace open
             Event::Query(q) => {
                 self.query = q.to_lowercase();
-                self.refilter();
+                if !self.stale {
+                    self.hint_match = self.results.filter(&self.items, &self.query);
+                }
                 self.cursor = 0;
                 vec![Effect::Redraw]
             }
@@ -238,8 +203,7 @@ impl PanelCore {
                 self.items = items;
                 self.stale = false;
                 self.refetching = false;
-                self.hint_match = None;
-                self.refilter();
+                self.hint_match = self.results.filter(&self.items, &self.query);
                 self.cursor = 0;
                 vec![Effect::Redraw]
             }
@@ -286,22 +250,23 @@ impl PanelCore {
             }
             PanelKey::Up => self.move_cursor(-1),
             PanelKey::Down => self.move_cursor(1),
-            PanelKey::ScrollUp => self.scroll(false, -SCROLL_STEP),
-            PanelKey::ScrollDown => self.scroll(false, SCROLL_STEP),
-            PanelKey::ScrollLeft => self.scroll(true, -SCROLL_STEP),
-            PanelKey::ScrollRight => self.scroll(true, SCROLL_STEP),
+            PanelKey::ScrollUp => self.scroll(false, -1),
+            PanelKey::ScrollDown => self.scroll(false, 1),
+            PanelKey::ScrollLeft => self.scroll(true, -1),
+            PanelKey::ScrollRight => self.scroll(true, 1),
             PanelKey::CtrlPressed => {
                 self.ctrl_tap_armed = true;
                 vec![]
             }
-            PanelKey::CtrlReleased => {
-                // Letting go of Ctrl after scrolling: positions are invalid,
-                // ask for a re-scan.
-                if self.stale {
-                    self.ctrl_tap_armed = false;
+            PanelKey::ScrollReleased => {
+                if self.stale && !self.refetching {
                     self.refetching = true;
-                    return vec![Effect::Redraw, Effect::Refetch];
+                    vec![Effect::Redraw, Effect::Refetch]
+                } else {
+                    vec![]
                 }
+            }
+            PanelKey::CtrlReleased => {
                 if !std::mem::take(&mut self.ctrl_tap_armed) {
                     return vec![];
                 }
@@ -317,10 +282,10 @@ impl PanelCore {
     }
 
     fn move_cursor(&mut self, delta: i32) -> Vec<Effect> {
-        if self.combined_len() == 0 {
+        if self.results.len() == 0 {
             return vec![];
         }
-        let max = (self.combined_len() - 1) as i32;
+        let max = (self.results.len() - 1) as i32;
         let new = (self.cursor as i32 + delta).clamp(0, max) as usize;
         if new == self.cursor && self.hint_match.is_none() {
             return vec![];
@@ -331,64 +296,18 @@ impl PanelCore {
         vec![Effect::Redraw]
     }
 
-    fn scroll(&mut self, horizontal: bool, amount: f64) -> Vec<Effect> {
+    fn scroll(&mut self, horizontal: bool, amount: i32) -> Vec<Effect> {
         self.scrolls += 1;
+        let interrupted = std::mem::take(&mut self.refetching);
         // The first scroll invalidates every element position: clear the
         // hints and the list until the post-scroll re-scan arrives.
-        if !self.stale {
+        if !self.stale || interrupted {
             self.stale = true;
-            self.refilter();
+            self.results.clear();
+            self.hint_match = None;
             return vec![Effect::Scroll { horizontal, amount }, Effect::Redraw];
         }
         vec![Effect::Scroll { horizontal, amount }]
-    }
-
-    fn refilter(&mut self) {
-        // Stale items have invalid positions; nothing is listed or matchable
-        // until the re-scan replaces them.
-        if self.stale {
-            self.hint_match = None;
-            self.label_matches.clear();
-            self.fuzzy_matches.clear();
-            return;
-        }
-
-        if self.query.is_empty() {
-            self.hint_match = None;
-            self.label_matches.clear();
-            self.fuzzy_matches = (0..self.items.len()).collect();
-            return;
-        }
-
-        // Hints the query is typing towards get their own section; the chip
-        // highlight engages only once the label is typed out exactly.
-        self.label_matches = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| it.label.starts_with(&self.query))
-            .map(|(i, _)| i)
-            .collect();
-        self.hint_match = self
-            .label_matches
-            .iter()
-            .copied()
-            .find(|&i| self.items[i].label == self.query);
-
-        let pattern = Pattern::parse(&self.query, CaseMatching::Ignore, Normalization::Smart);
-        let mut buf = Vec::new();
-        let mut scored: Vec<(u32, usize)> = Vec::new();
-        for (i, item) in self.items.iter().enumerate() {
-            if item.label.starts_with(&self.query) {
-                continue; // already listed in the hints section
-            }
-            if let Some(s) = pattern.score(Utf32Str::new(&item.text, &mut buf), &mut self.matcher) {
-                scored.push((s, i));
-            }
-        }
-        // Higher score first; ties keep the original (priority) order.
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        self.fuzzy_matches = scored.into_iter().map(|(_, i)| i).collect();
     }
 }
 
@@ -446,66 +365,6 @@ pub fn place_panel(
     best.unwrap().1
 }
 
-fn scroll_into_view(
-    scroller: &gtk::ScrolledWindow,
-    list: &gtk::ListBox,
-    row: &gtk::ListBoxRow,
-) -> bool {
-    let Some(b) = row.compute_bounds(list) else {
-        return false;
-    };
-    let (top, bottom) = (f64::from(b.y()), f64::from(b.y() + b.height()));
-    let va = scroller.vadjustment();
-    if top < va.value() {
-        va.set_value(top);
-    } else if bottom > va.value() + va.page_size() {
-        va.set_value(bottom - va.page_size());
-    }
-    true
-}
-
-/// A non-selectable text row: section header ("hints" / "matches") or the
-/// empty-state message.
-fn inert_row(text: &str, css_class: &str, xalign: f32) -> gtk::ListBoxRow {
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class(css_class);
-    label.set_xalign(xalign);
-    let row = gtk::ListBoxRow::new();
-    row.set_child(Some(&label));
-    row.set_activatable(false);
-    row.set_selectable(false);
-    row
-}
-
-/// An element row: hint chip (cyan only when its label is typed out), name,
-/// and a dim role tag.
-fn item_row(hint: &Hint, hint_typed_out: bool) -> gtk::ListBoxRow {
-    let (label, name, role) = (
-        hint.label.as_str(),
-        hint.element.name.as_str(),
-        format!("{:?}", hint.element.role),
-    );
-    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    let chip = gtk::Label::new(Some(label));
-    chip.add_css_class("peck-chip");
-    if hint_typed_out {
-        chip.add_css_class("peck-chip-selected");
-    }
-    let name_label = gtk::Label::new(Some(name));
-    name_label.add_css_class("peck-name");
-    name_label.set_ellipsize(pango::EllipsizeMode::End);
-    name_label.set_hexpand(true);
-    name_label.set_xalign(0.0);
-    let role_label = gtk::Label::new(Some(role.as_str()));
-    role_label.add_css_class("peck-role");
-    hbox.append(&chip);
-    hbox.append(&name_label);
-    hbox.append(&role_label);
-    let row = gtk::ListBoxRow::new();
-    row.set_child(Some(&hbox));
-    row
-}
-
 /// Build the core's items from located hints.
 fn items_from(hints: &[Hint]) -> Vec<Item> {
     hints
@@ -518,374 +377,440 @@ fn items_from(hints: &[Hint]) -> Vec<Item> {
         .collect()
 }
 
-/// Run one panel interaction: hints overlay + panel window, until an action
-/// or dismissal. Works with an empty `hints` (scroll-only). `refetch` asks
-/// the worker thread to re-scan the window after scrolling.
+struct Panel {
+    core: PanelCore,
+    layer: HintLayer,
+    bounds: Option<Rect>,
+    target: Rect,
+    query: Entity<InputState>,
+    _query_changes: Subscription,
+    _shortcuts: Subscription,
+    first_row: usize,
+    visible_rows: usize,
+    events: mpsc::UnboundedSender<Event>,
+    ctrl: bool,
+    scroll_modifiers: bool,
+}
+
+impl Panel {
+    fn outcome(&self, outcome: CoreOutcome) -> PanelOutcome {
+        match outcome {
+            CoreOutcome::Dismissed { scrolls, warped } => {
+                PanelOutcome::Dismissed { scrolls, warped }
+            }
+            CoreOutcome::Clicked { index, at, double } => PanelOutcome::Clicked {
+                element: self.layer.hints[index].element.clone(),
+                at,
+                double,
+            },
+            CoreOutcome::RightClicked { index, at } => PanelOutcome::RightClicked {
+                element: self.layer.hints[index].element.clone(),
+                at,
+            },
+        }
+    }
+
+    fn shortcut(stroke: &Keystroke) -> PanelKey {
+        let ctrl = stroke.modifiers.control;
+        let scroll = ctrl && stroke.modifiers.shift;
+        match stroke.key.as_str() {
+            "escape" => PanelKey::Escape,
+            "enter" => PanelKey::Return { ctrl },
+            "up" => PanelKey::Up,
+            "down" => PanelKey::Down,
+            "p" if ctrl => PanelKey::Up,
+            "n" if ctrl => PanelKey::Down,
+            "h" if scroll => PanelKey::ScrollLeft,
+            "j" if scroll => PanelKey::ScrollDown,
+            "k" if scroll => PanelKey::ScrollUp,
+            "l" if scroll => PanelKey::ScrollRight,
+            _ => PanelKey::Other,
+        }
+    }
+
+    fn status(&self) -> Div {
+        let status = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .flex_none()
+            .px(px(10.))
+            .py(px(6.))
+            .text_size(px(11.));
+        let shortcut = |keys: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .child(Kbd::label(keys))
+                .child(label)
+        };
+        if self.core.grace.is_some() {
+            return status.child(shortcut("↵", "again to double-click"));
+        }
+        if self.core.refetching {
+            return status.child("Re-scanning…");
+        }
+
+        status
+            .child(shortcut("↵", "click"))
+            .child(shortcut("Ctrl ↵", "right-click"))
+            .child(shortcut("↵ ↵", "double-click"))
+            .child(shortcut("Ctrl", "warp"))
+            .child(shortcut("Ctrl Shift HJKL", "scroll"))
+            .child(shortcut(
+                "Esc",
+                if self.core.query.is_empty() {
+                    "dismiss"
+                } else {
+                    "clear"
+                },
+            ))
+    }
+
+    fn row(&self, row: Row, theme: &Theme) -> Div {
+        let mut element = div()
+            .h(px(ROW_H as f32))
+            .flex()
+            .items_center()
+            .px(px(6.))
+            .rounded(px(6.));
+        match row {
+            Row::Header(text) => element
+                .text_size(px(10.))
+                .text_color(theme.muted_foreground)
+                .child(text),
+            Row::Item(index) => {
+                let matched = self.core.hint_match == Some(index);
+                if self.core.selected() == Some(index) {
+                    element = element.bg(theme.list_active);
+                }
+                let hint = &self.layer.hints[index];
+                element
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x101010))
+                            .bg(rgb(if matched { 0x00e6ff } else { 0xffc800 }))
+                            .child(hint.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(hint.element.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{:?}", hint.element.role)),
+                    )
+            }
+        }
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Measure the full legend once so shorter status messages never move the panel.
+        let bounds = if let Some(bounds) = self.bounds {
+            bounds
+        } else {
+            let width = (self.target.2 * 0.6)
+                .clamp(PANEL_MIN_W, PANEL_MAX_W)
+                .min((self.layer.output.0 - 2. * MARGIN).max(1.));
+            let footer = self
+                .status()
+                .w(px((width - 2.).max(0.) as f32))
+                .into_any_element()
+                .layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+            let chrome = CHROME_H + f64::from(f32::from(footer.height));
+            let available = self.layer.output.1 - 2. * MARGIN - chrome;
+            self.visible_rows = self.visible_rows.min((available / ROW_H).max(1.) as usize);
+            let height = chrome + self.visible_rows as f64 * ROW_H;
+            let chips = self.layer.chip_boxes(window, cx);
+            let (x, y) = place_panel((width, height), self.target, self.layer.output, &chips);
+            let bounds = (x, y, width, height);
+            self.bounds = Some(bounds);
+            bounds
+        };
+        let theme = cx.theme();
+        let results = &self.core.results;
+        let total = results.row_count();
+        let mut list = div().mx(px(8.)).flex_1().min_h_0().overflow_hidden();
+        if total == 0 {
+            self.first_row = 0;
+            let message = div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground);
+            if !self.core.refetching {
+                list = list.child(if self.core.stale {
+                    message
+                        .child("release")
+                        .child(Kbd::label("Ctrl Shift"))
+                        .child("to re-scan")
+                } else if self.layer.hints.is_empty() {
+                    message.child("no accessible elements")
+                } else {
+                    message.child("no matches")
+                });
+            }
+        } else {
+            let selected = results.row_for_cursor(self.core.cursor);
+            self.first_row = self
+                .first_row
+                .min(total.saturating_sub(self.visible_rows))
+                .clamp((selected + 1).saturating_sub(self.visible_rows), selected);
+            let end = (self.first_row + self.visible_rows).min(total);
+            list =
+                list.children((self.first_row..end).map(|row| self.row(results.row(row), theme)));
+        }
+
+        let panel = at(bounds)
+            .font_family(theme.font_family.clone())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius)
+            .text_color(theme.popover_foreground)
+            .child(
+                div()
+                    .mx(px(8.))
+                    .mt(px(INPUT_TOP as f32))
+                    .mb(px(INPUT_BOTTOM as f32))
+                    .flex_none()
+                    .child(
+                        Input::new(&self.query)
+                            .h(px(INPUT_H as f32))
+                            .aria_label("Search"),
+                    ),
+            )
+            .child(list)
+            .child(self.status().text_color(theme.muted_foreground));
+
+        div()
+            .size_full()
+            .on_modifiers_changed(
+                cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, _| {
+                    let scrolling = event.control && event.shift;
+                    if this.scroll_modifiers && !scrolling {
+                        let _ = this.events.send(Event::Key(PanelKey::ScrollReleased));
+                    }
+                    this.scroll_modifiers = scrolling;
+                    if this.ctrl != event.control {
+                        this.ctrl = event.control;
+                        let key = if event.control {
+                            PanelKey::CtrlPressed
+                        } else {
+                            PanelKey::CtrlReleased
+                        };
+                        let _ = this.events.send(Event::Key(key));
+                    }
+                }),
+            )
+            .when(!self.core.stale, |root| {
+                root.child(self.layer.render(
+                    &self.core.query,
+                    self.core.selected(),
+                    self.core.hint_match,
+                    Some(bounds),
+                    window,
+                    cx,
+                ))
+            })
+            .child(panel)
+    }
+}
+
+/// Run one panel interaction in a click-through layer surface. The query and
+/// chips share its coordinate space, and only this surface owns the keyboard.
 pub async fn run(
+    cx: &mut AsyncApp,
     geom: &WindowGeometry,
     hints: Vec<Hint>,
     refetch: mpsc::Sender<super::HintsReply>,
 ) -> Result<PanelOutcome> {
-    super::ensure_css();
-
     let vp = VirtualPointer::new(geom)?;
-
-    let items = items_from(&hints);
-
-    // Focused window and output rects in output-local logical px.
+    let core = PanelCore::new(items_from(&hints));
     let win = (
         geom.content_origin.0,
         geom.content_origin.1,
         f64::from(geom.window_size.0),
         f64::from(geom.window_size.1),
     );
-    let out = (
-        f64::from(geom.output_logical_size.0),
-        f64::from(geom.output_logical_size.1),
-    );
-    let win_center_phys =
+    let win_center =
         crate::geometry::correct((0, 0, geom.window_size.0, geom.window_size.1), geom).center();
+    let visible_rows = hints.len().clamp(1, MAX_ROWS);
+    let layer = HintLayer::new(geom, hints);
 
-    // Panel size and placement (scored against the overlay's measured chip
-    // boxes). The panel stays put across re-scans; only its contents change.
-    let pw = (win.2 * 0.6)
-        .clamp(PANEL_MIN_W, PANEL_MAX_W)
-        .min(out.0 - 2.0 * MARGIN);
-    let ph = INPUT_H + STATUS_H + hints.len().clamp(1, MAX_ROWS) as f64 * ROW_H;
-
-    // Hints overlay: chips + selection highlight; the panel owns the keyboard.
-    // Created before placement so its chip widgets can be measured. Its state
-    // is the single owner of the hints the rows/chips/outcome refer to;
-    // replaced wholesale (with the core's items) when a re-scan lands.
-    let overlay = HintsOverlay::new(geom, hints, KeyboardMode::None)?;
-    let (px, py) = place_panel((pw, ph), win, out, &overlay.chip_boxes());
-    overlay.state.borrow_mut().avoid = Some((px, py, pw, ph));
-    overlay.sync();
-    overlay.window.present();
-
-    // Panel window.
-    let window = gtk::Window::new();
-    window.add_css_class("peck-panel");
-    window.init_layer_shell();
-    window.set_layer(Layer::Overlay);
-    window.set_anchor(Edge::Top, true);
-    window.set_anchor(Edge::Left, true);
-    window.set_margin(Edge::Top, py.round() as i32);
-    window.set_margin(Edge::Left, px.round() as i32);
-    window.set_namespace(Some("peck-panel"));
-    window.set_keyboard_mode(KeyboardMode::Exclusive);
-    if let Some(monitor) = monitor_for(&geom.output_name) {
-        window.set_monitor(Some(&monitor));
-    }
-    window.set_default_size(pw.round() as i32, ph.round() as i32);
-
-    // Click-through, like the hints overlay: the panel often sits over the
-    // focused window, and synthetic clicks/scrolls (and real mouse input)
-    // must reach the app underneath, not the panel's widgets.
-    super::click_through(&window);
-
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    vbox.set_size_request(pw.round() as i32, ph.round() as i32);
-
-    let entry = gtk::Text::new();
-    entry.add_css_class("peck-query");
-    entry.set_placeholder_text(Some("type a hint or search…"));
-    vbox.append(&entry);
-
-    let list = gtk::ListBox::new();
-    list.add_css_class("peck-list");
-    list.set_selection_mode(gtk::SelectionMode::Single);
-    let scroller = gtk::ScrolledWindow::new();
-    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_child(Some(&list));
-    scroller.set_vexpand(true);
-    vbox.append(&scroller);
-
-    let status = gtk::Label::new(Some(STATUS_LEGEND));
-    status.add_css_class("peck-status");
-    status.set_xalign(0.0);
-    vbox.append(&status);
-
-    window.set_child(Some(&vbox));
-
-    let core = Rc::new(RefCell::new(PanelCore::new(items)));
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
-
-    // Set while a frame-clock callback is pending to scroll the selection
-    // into view; keeps render from stacking duplicate callbacks.
-    let scroll_armed = Rc::new(Cell::new(false));
-
-    // Signature of what the list last displayed: the row widgets are rebuilt
-    // only when this changes, so a pure selection move (e.g. held Down) keeps
-    // the existing, already-laid-out rows and scrolls synchronously instead of
-    // racing a fresh layout. Fields: (label matches, fuzzy matches, typed-out
-    // hint, stale flag, whether any elements exist).
-    type RenderSig = (Vec<usize>, Vec<usize>, Option<usize>, bool, bool);
-    let last_render: Rc<RefCell<Option<RenderSig>>> = Rc::new(RefCell::new(None));
-
-    // Item index → its laid-out row, rebuilt in lockstep with the list rows.
-    // Lets the selection step (which runs every frame, including on moves that
-    // don't rebuild) map the core's selected item straight to its row without
-    // re-deriving the header-aware row order.
-    let rows_by_item: Rc<RefCell<HashMap<usize, gtk::ListBoxRow>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-
-    // Render the status line and sectioned list, and sync the hints overlay
-    // with the selection. The status text is derived from core state here so
-    // no effect arm has to mutate (and later restore) it by hand.
-    let render = {
-        let core = core.clone();
-        let scroll_armed = scroll_armed.clone();
-        let last_render = last_render.clone();
-        let rows_by_item = rows_by_item.clone();
-        let list = list.clone();
-        let scroller = scroller.clone();
-        let status = status.clone();
-        let overlay = overlay.clone();
-        move || {
-            let core = core.borrow();
-
-            status.set_text(if core.grace.is_some() {
-                STATUS_GRACE
-            } else if core.refetching {
-                "re-scanning…"
-            } else {
-                STATUS_LEGEND
+    let (events, mut input) = mpsc::unbounded_channel();
+    let window = open_overlay(cx, geom, "peck-panel", move |window, cx| {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+        let handle = window.window_handle();
+        let keys = events.clone();
+        // Input binds Enter, Escape and arrows before ordinary key-down listeners run.
+        let shortcuts = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle || event.keystroke.key == "control" {
+                return;
+            }
+            let key = Panel::shortcut(&event.keystroke);
+            let _ = keys.send(Event::Key(key));
+            if key != PanelKey::Other {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+        });
+        let panel = cx.new(|cx: &mut Context<Panel>| {
+            let changes = cx.subscribe(&query, |panel, query, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = query.read(cx).value().to_string();
+                    let _ = panel.events.send(Event::Query(value));
+                }
             });
-
-            let empty = core.label_matches.is_empty() && core.fuzzy_matches.is_empty();
-            let hints_empty = overlay.state.borrow().hints.is_empty();
-
-            let changed = match last_render.borrow().as_ref() {
-                Some((l, f, h, s, he)) => {
-                    l != &core.label_matches
-                        || f != &core.fuzzy_matches
-                        || *h != core.hint_match
-                        || *s != core.stale
-                        || *he != hints_empty
-                }
-                None => true,
-            };
-            if changed {
-                *last_render.borrow_mut() = Some((
-                    core.label_matches.clone(),
-                    core.fuzzy_matches.clone(),
-                    core.hint_match,
-                    core.stale,
-                    hints_empty,
-                ));
-                list.remove_all();
-                let mut rows = rows_by_item.borrow_mut();
-                rows.clear();
-                let hints = &overlay.state.borrow().hints;
-                if empty {
-                    let text = if core.stale {
-                        "release ⌃ to re-scan"
-                    } else if hints_empty {
-                        "no accessible elements — ⌃hjkl scrolls"
-                    } else {
-                        "no matches"
-                    };
-                    list.append(&inert_row(text, "peck-empty", 0.5));
-                } else {
-                    // Hints the query is typing towards, above the fuzzy matches.
-                    if !core.label_matches.is_empty() {
-                        list.append(&inert_row("hints", "peck-section", 0.0));
-                        for &idx in &core.label_matches {
-                            let row = item_row(&hints[idx], core.hint_match == Some(idx));
-                            list.append(&row);
-                            rows.insert(idx, row);
-                        }
-                        if !core.fuzzy_matches.is_empty() {
-                            list.append(&inert_row("matches", "peck-section", 0.0));
-                        }
-                    }
-                    for &idx in &core.fuzzy_matches {
-                        let row = item_row(&hints[idx], false);
-                        list.append(&row);
-                        rows.insert(idx, row);
-                    }
-                }
+            Panel {
+                core,
+                layer,
+                bounds: None,
+                target: win,
+                query: query.clone(),
+                _query_changes: changes,
+                _shortcuts: shortcuts,
+                first_row: 0,
+                visible_rows,
+                events,
+                ctrl: false,
+                scroll_modifiers: false,
             }
+        });
+        query.update(cx, |query, cx| query.focus(window, cx));
+        panel
+    })
+    .await?;
 
-            // Select and scroll the cursor row into view
-            match core
-                .selected()
-                .and_then(|idx| rows_by_item.borrow().get(&idx).cloned())
-            {
-                Some(row) => {
-                    list.select_row(Some(&row));
-                    if !scroll_into_view(&scroller, &list, &row) && !scroll_armed.replace(true) {
-                        let scroller = scroller.clone();
-                        let scroll_armed = scroll_armed.clone();
-                        list.add_tick_callback(move |list, _clock| {
-                            let Some(row) = list.selected_row() else {
-                                scroll_armed.set(false);
-                                return glib::ControlFlow::Break;
-                            };
-                            if !scroll_into_view(&scroller, list, &row) {
-                                return glib::ControlFlow::Continue; // not laid out yet
-                            }
-                            scroll_armed.set(false);
-                            glib::ControlFlow::Break
-                        });
-                    }
-                }
-                None => list.select_row(gtk::ListBoxRow::NONE),
+    let mut grace = None;
+    let mut scan = None;
+    let result = loop {
+        let event = tokio::select! {
+            event = input.recv() => event,
+            _ = wait_for(&mut grace) => {
+                grace = None;
+                Some(Event::GraceElapsed)
             }
-
-            // Hint chips: filter by the query prefix; green outline on the
-            // selection, cyan chip only for a typed-out hint; everything
-            // hidden while positions are stale.
-            {
-                let mut st = overlay.state.borrow_mut();
-                st.typed = core.query.clone();
-                st.selected = core.selected();
-                st.hint_match = core.hint_match;
-                st.hidden = core.stale;
+            hints = wait_for(&mut scan) => {
+                scan = None;
+                window.update(cx, |panel, _, cx| {
+                    panel.layer.hints = hints;
+                    panel.core.on_event(Event::NewHints(items_from(&panel.layer.hints)));
+                    cx.notify();
+                })?;
+                continue;
             }
-            overlay.sync();
-        }
-    };
-
-    // Wire input → events.
-    entry.connect_changed({
-        let tx = ev_tx.clone();
-        move |e| {
-            let _ = tx.send(Event::Query(e.text().to_string()));
-        }
-    });
-
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let tx = ev_tx.clone();
-        move |_, keyval, _, state| {
-            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-            // Intercepted keys never reach the entry; everything else does
-            // (but still disarms a pending Ctrl tap via PanelKey::Other).
-            let (key, stop) = match keyval {
-                gdk::Key::Escape => (PanelKey::Escape, true),
-                gdk::Key::Return | gdk::Key::KP_Enter => (PanelKey::Return { ctrl }, true),
-                gdk::Key::Up => (PanelKey::Up, true),
-                gdk::Key::Down => (PanelKey::Down, true),
-                gdk::Key::p | gdk::Key::P if ctrl => (PanelKey::Up, true),
-                gdk::Key::n | gdk::Key::N if ctrl => (PanelKey::Down, true),
-                gdk::Key::h | gdk::Key::H if ctrl => (PanelKey::ScrollLeft, true),
-                gdk::Key::j | gdk::Key::J if ctrl => (PanelKey::ScrollDown, true),
-                gdk::Key::k | gdk::Key::K if ctrl => (PanelKey::ScrollUp, true),
-                gdk::Key::l | gdk::Key::L if ctrl => (PanelKey::ScrollRight, true),
-                gdk::Key::Control_L | gdk::Key::Control_R => (PanelKey::CtrlPressed, false),
-                _ => (PanelKey::Other, false),
-            };
-            let _ = tx.send(Event::Key(key));
-            if stop {
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    });
-    keys.connect_key_released({
-        let tx = ev_tx.clone();
-        move |_, keyval, _, _| {
-            if matches!(keyval, gdk::Key::Control_L | gdk::Key::Control_R) {
-                let _ = tx.send(Event::Key(PanelKey::CtrlReleased));
-            }
-        }
-    });
-    window.add_controller(keys);
-
-    render();
-    window.present();
-    entry.grab_focus();
-
-    // Event loop: feed the core, execute its effects.
-    let outcome = loop {
-        let Some(event) = ev_rx.recv().await else {
-            break CoreOutcome::Dismissed {
+        };
+        let Some(event) = event else {
+            return Ok(PanelOutcome::Dismissed {
                 scrolls: 0,
                 warped: false,
-            };
+            });
         };
-        let effects = core.borrow_mut().on_event(event);
-        let mut finished = None;
-        for effect in effects {
-            match effect {
-                Effect::Redraw => render(),
-                Effect::ClearQuery => entry.set_text(""),
-                Effect::Warp(x, y) => {
-                    if let Err(e) = vp.warp(x, y) {
-                        tracing::warn!(error = %e, "warp failed");
+        let mut wheel = None;
+        let result = window.update(cx, |panel, window, cx| -> Result<_> {
+            let first_scroll = !panel.core.stale;
+            for effect in panel.core.on_event(event) {
+                match effect {
+                    Effect::Redraw => cx.notify(),
+                    Effect::ClearQuery => panel
+                        .query
+                        .update(cx, |query, cx| query.replace_all("", window, cx)),
+                    Effect::Warp(x, y) => vp.warp(x, y)?,
+                    Effect::Click { button, at } => {
+                        vp.warp(at.0, at.1)?;
+                        vp.click(button)?;
                     }
-                }
-                Effect::Click { button, at } => {
-                    let result = vp.warp(at.0, at.1).and_then(|()| vp.click(button));
-                    if let Err(e) = result {
-                        tracing::warn!(error = %e, "click failed");
+                    Effect::Scroll { horizontal, amount } => {
+                        // Dropping the previous receiver cancels a scan of outdated positions.
+                        scan = None;
+                        let axis = if horizontal {
+                            Axis::HorizontalScroll
+                        } else {
+                            Axis::VerticalScroll
+                        };
+                        vp.warp(win_center.0, win_center.1)?;
+                        wheel = Some((axis, amount, first_scroll));
                     }
-                }
-                Effect::Scroll { horizontal, amount } => {
-                    let axis = if horizontal {
-                        Axis::HorizontalScroll
-                    } else {
-                        Axis::VerticalScroll
-                    };
-                    let result = vp
-                        .warp(win_center_phys.0, win_center_phys.1)
-                        .and_then(|()| vp.scroll(axis, amount));
-                    if let Err(e) = result {
-                        tracing::warn!(error = %e, "scroll failed");
+                    Effect::ArmGrace => {
+                        grace = Some(
+                            cx.background_executor()
+                                .timer(Duration::from_millis(GRACE_MS)),
+                        );
                     }
-                }
-                Effect::ArmGrace => {
-                    let tx = ev_tx.clone();
-                    glib::spawn_future_local(async move {
-                        glib::timeout_future(Duration::from_millis(GRACE_MS)).await;
-                        let _ = tx.send(Event::GraceElapsed);
-                    });
-                }
-                Effect::Refetch => {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if refetch.send(reply_tx).await.is_ok() {
-                        if let Ok(new_hints) = reply_rx.await {
-                            let items = items_from(&new_hints);
-                            overlay.set_hints(new_hints);
-                            let _ = ev_tx.send(Event::NewHints(items));
-                        }
+                    Effect::Refetch => {
+                        // Allow smooth scrolling to settle before reading element bounds.
+                        let delay = cx.background_executor().timer(SCROLL_SETTLE);
+                        let sender = &refetch;
+                        scan = Some(Box::pin(async move {
+                            delay.await;
+                            rescan(sender).await
+                        }));
                     }
+                    Effect::Finish(outcome) => return Ok(Some(panel.outcome(outcome))),
                 }
-                Effect::Finish(out) => finished = Some(out),
             }
-        }
-        if let Some(out) = finished {
-            break out;
+            Ok(None)
+        })?;
+        match result {
+            Ok(None) => {
+                if let Some((axis, amount, first_scroll)) = wheel {
+                    // Firefox can drop the first wheel event while processing pointer enter.
+                    if first_scroll {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    if let Err(error) = vp.scroll(axis, amount) {
+                        break Err(error);
+                    }
+                }
+            }
+            Ok(Some(outcome)) => break Ok(outcome),
+            Err(error) => break Err(error),
         }
     };
+    close_overlay(cx, window)?;
+    result
+}
 
-    let result = {
-        let hints = &overlay.state.borrow().hints;
-        match outcome {
-            CoreOutcome::Dismissed { scrolls, warped } => {
-                PanelOutcome::Dismissed { scrolls, warped }
-            }
-            CoreOutcome::Clicked { index, at, double } => PanelOutcome::Clicked {
-                element: hints[index].element.clone(),
-                at,
-                double,
-            },
-            CoreOutcome::RightClicked { index, at } => PanelOutcome::RightClicked {
-                element: hints[index].element.clone(),
-                at,
-            },
-        }
-    };
+async fn wait_for<F: std::future::Future + Unpin>(task: &mut Option<F>) -> F::Output {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
 
-    window.set_visible(false);
-    overlay.dismiss().await; // syncs with the compositor
-    window.destroy();
-
-    Ok(result)
+async fn rescan(refetch: &mpsc::Sender<super::HintsReply>) -> Vec<Hint> {
+    let (reply, receive) = oneshot::channel();
+    if refetch.send(reply).await.is_err() {
+        return Vec::new();
+    }
+    receive.await.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -910,11 +835,32 @@ mod tests {
     }
 
     #[test]
+    fn panel_shortcuts_leave_editing_to_input() {
+        for (key, expected) in [
+            ("enter", PanelKey::Return { ctrl: false }),
+            ("ctrl-enter", PanelKey::Return { ctrl: true }),
+            ("escape", PanelKey::Escape),
+            ("up", PanelKey::Up),
+            ("down", PanelKey::Down),
+            ("ctrl-shift-h", PanelKey::ScrollLeft),
+            ("ctrl-shift-l", PanelKey::ScrollRight),
+            ("ctrl-shift-j", PanelKey::ScrollDown),
+            ("ctrl-shift-k", PanelKey::ScrollUp),
+            ("ctrl-j", PanelKey::Other),
+            ("ctrl-a", PanelKey::Other),
+            ("ctrl-z", PanelKey::Other),
+            ("left", PanelKey::Other),
+            ("backspace", PanelKey::Other),
+        ] {
+            assert_eq!(Panel::shortcut(&Keystroke::parse(key).unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn empty_query_selects_first_by_priority() {
         let core = core();
         assert_eq!(core.selected(), Some(0));
-        assert!(core.label_matches.is_empty());
-        assert_eq!(core.fuzzy_matches, [0, 1, 2]);
+        assert_eq!(core.results.row_count(), 3);
     }
 
     #[test]
@@ -924,9 +870,7 @@ mod tests {
         core.on_event(Event::Query("a".into()));
         assert_eq!(core.hint_match, Some(1));
         assert_eq!(core.selected(), Some(1));
-        // The matched hint sits in its own section, not the fuzzy list.
-        assert_eq!(core.label_matches, [1]);
-        assert!(!core.fuzzy_matches.contains(&1));
+        assert_eq!(core.results.row(1), Row::Item(1));
     }
 
     #[test]
@@ -938,7 +882,8 @@ mod tests {
         ]);
         core.on_event(Event::Query("s".into()));
         // Both "sa" and "sd" are reachable hints: own section, above fuzzy.
-        assert_eq!(core.label_matches, [0, 1]);
+        assert_eq!(core.results.row(1), Row::Item(0));
+        assert_eq!(core.results.row(2), Row::Item(1));
         assert_eq!(core.hint_match, None, "shortcode not typed out yet");
         // The cursor still selects the first listed hint (green outline).
         assert_eq!(core.selected(), Some(0));
@@ -952,9 +897,8 @@ mod tests {
     fn fuzzy_ranks_when_no_hint_matches() {
         let mut core = core();
         core.on_event(Event::Query("sett".into()));
-        assert!(core.label_matches.is_empty());
+        assert_eq!(core.results.row(0), Row::Item(1));
         assert_eq!(core.selected(), Some(1), "Settings should rank first");
-        assert!(!core.fuzzy_matches.is_empty());
     }
 
     #[test]
@@ -966,7 +910,8 @@ mod tests {
         assert_eq!(fx, vec![Effect::Redraw]);
         // Cursor moved past the one-entry hint section into the fuzzy list.
         assert_eq!(core.hint_match, None);
-        assert_eq!(core.selected(), core.fuzzy_matches.first().copied());
+        assert_eq!(core.results.row(2), Row::Header("matches"));
+        assert_eq!(core.results.row(3), Row::Item(core.selected().unwrap()));
     }
 
     #[test]
@@ -1068,7 +1013,7 @@ mod tests {
     fn ctrl_chord_does_not_warp() {
         let mut core = core();
         core.on_event(Event::Key(PanelKey::CtrlPressed));
-        core.on_event(Event::Key(PanelKey::ScrollDown)); // Ctrl+J
+        core.on_event(Event::Key(PanelKey::Down)); // Ctrl+N
         let fx = core.on_event(Event::Key(PanelKey::CtrlReleased));
         assert!(
             !fx.iter().any(|e| matches!(e, Effect::Warp(..))),
@@ -1086,7 +1031,7 @@ mod tests {
             vec![
                 Effect::Scroll {
                     horizontal: false,
-                    amount: SCROLL_STEP
+                    amount: 1
                 },
                 Effect::Redraw,
             ]
@@ -1096,7 +1041,7 @@ mod tests {
             fx,
             vec![Effect::Scroll {
                 horizontal: true,
-                amount: -SCROLL_STEP
+                amount: -1
             }]
         );
         let fx = core.on_event(Event::Key(PanelKey::Escape));
@@ -1112,11 +1057,10 @@ mod tests {
     #[test]
     fn scrolling_invalidates_hints_until_rescan() {
         let mut core = core();
-        core.on_event(Event::Key(PanelKey::CtrlPressed));
         core.on_event(Event::Key(PanelKey::ScrollDown));
         // Stale: nothing listed, nothing selectable, typing changes nothing.
         assert!(core.stale);
-        assert!(core.label_matches.is_empty() && core.fuzzy_matches.is_empty());
+        assert_eq!(core.results.row_count(), 0);
         assert_eq!(core.selected(), None);
         core.on_event(Event::Query("a".into()));
         assert_eq!(core.selected(), None, "stale items must not be matchable");
@@ -1124,18 +1068,38 @@ mod tests {
             core.on_event(Event::Key(PanelKey::Return { ctrl: false })),
             vec![]
         );
-        // Releasing Ctrl asks for a re-scan instead of warping.
-        let fx = core.on_event(Event::Key(PanelKey::CtrlReleased));
+        let fx = core.on_event(Event::Key(PanelKey::ScrollReleased));
         assert_eq!(fx, vec![Effect::Redraw, Effect::Refetch]);
+    }
+
+    #[test]
+    fn scrolling_during_a_scan_requests_fresh_positions_on_release() {
+        let mut core = core();
+        core.on_event(Event::Key(PanelKey::ScrollDown));
+        core.on_event(Event::Key(PanelKey::ScrollReleased));
+        assert!(core.refetching);
+        assert!(core
+            .on_event(Event::Key(PanelKey::ScrollReleased))
+            .is_empty());
+        core.on_event(Event::Key(PanelKey::ScrollUp));
+        assert!(!core.refetching);
+        assert_eq!(core.selected(), None);
+        assert_eq!(
+            core.on_event(Event::Key(PanelKey::ScrollReleased)),
+            vec![Effect::Redraw, Effect::Refetch]
+        );
+        assert!(matches!(
+            core.on_event(Event::Key(PanelKey::Escape)).as_slice(),
+            [Effect::Finish(CoreOutcome::Dismissed { scrolls: 2, .. })]
+        ));
     }
 
     #[test]
     fn new_hints_replace_stale_items_and_reapply_the_query() {
         let mut core = core();
         core.on_event(Event::Query("sett".into()));
-        core.on_event(Event::Key(PanelKey::CtrlPressed));
         core.on_event(Event::Key(PanelKey::ScrollDown));
-        core.on_event(Event::Key(PanelKey::CtrlReleased));
+        core.on_event(Event::Key(PanelKey::ScrollReleased));
         // Fresh scan arrives (different positions, new element first).
         let fx = core.on_event(Event::NewHints(vec![
             item("s", (5, 500), "Better Settings Button"),

@@ -15,12 +15,13 @@ tokio = { version = "1", default-features = false, features = [
     "rt",
     "macros",
     "net",
+    "io-util",
     "sync",
     "time",
     "signal",
 ] }
 
-atspi = { version = "0.30", features = ["tokio"] }
+atspi = { version = "0.30", features = ["zbus"] }
 
 # The IPC schema already has tile positions; the compositor must include PR #4711.
 niri-ipc = "=26.4.0"
@@ -31,8 +32,12 @@ wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 smithay-client-toolkit = { version = "0.20", default-features = false }
 
-gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
-gtk4-layer-shell = "0.8"
+gpui = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+raw-window-handle = "0.6"
+gpui-component = "=1.0.0"
+uuid = { version = "1", features = ["v5"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
 nucleo-matcher = "0.3"
 
 clap = { version = "4", features = ["derive"] }

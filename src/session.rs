@@ -239,20 +239,20 @@ impl Session {
 
         let (refetch_tx, mut refetch_rx) = tokio::sync::mpsc::channel::<crate::ui::HintsReply>(1);
         let panel = ui.run_panel(geom.clone(), hints, refetch_tx);
-        tokio::pin!(panel);
-        let mut refetch_open = true;
-        let outcome = loop {
-            tokio::select! {
-                outcome = &mut panel => break outcome?,
-                request = refetch_rx.recv(), if refetch_open => match request {
-                    Some(reply) => {
-                        let located = self.located_or_empty(&geom, frame.clone()).await;
+        let rescans = async {
+            while let Some(mut reply) = refetch_rx.recv().await {
+                tokio::select! {
+                    _ = reply.closed() => continue,
+                    located = self.located_or_empty(&geom, frame.clone()) => {
                         let _ = reply.send(hints::assign(&located, style));
                     }
-                    // Sender dropped: the panel is tearing down.
-                    None => refetch_open = false,
-                },
+                }
             }
+        };
+        tokio::pin!(panel);
+        let outcome = tokio::select! {
+            outcome = &mut panel => outcome?,
+            _ = rescans => panel.await?,
         };
         Ok(Activation::Panel(outcome))
     }

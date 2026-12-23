@@ -179,11 +179,10 @@ impl VirtualPointer {
         self.flush()
     }
 
-    /// Scroll by `value` along `axis` (positive = down/right; ~15.0 is one
-    /// wheel detent), delivered to whatever surface is under the cursor.
-    pub fn scroll(&self, axis: wl_pointer::Axis, value: f64) -> Result<()> {
+    pub fn scroll(&self, axis: wl_pointer::Axis, steps: i32) -> Result<()> {
         self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
-        self.pointer.axis(self.now_ms(), axis, value);
+        self.pointer
+            .axis_discrete(self.now_ms(), axis, 15.0 * f64::from(steps), steps);
         self.pointer.frame();
         self.flush()
     }

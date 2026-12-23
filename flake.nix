@@ -3,28 +3,49 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { nixpkgs, ... }:
+  inputs.rust-overlay = {
+    url = "github:oxalica/rust-overlay";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { nixpkgs, rust-overlay, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f:
         nixpkgs.lib.genAttrs systems
-          (system: f { inherit system; pkgs = nixpkgs.legacyPackages.${system}; });
+          (system: f { inherit system; pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; }; });
 
+      toolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      rustPlatform = pkgs: pkgs.makeRustPlatform {
+        cargo = toolchain pkgs;
+        rustc = toolchain pkgs;
+      };
       nativeBuildInputs = pkgs: [ pkgs.pkg-config ];
       buildInputs = pkgs: [
-        pkgs.gtk4
-        pkgs.gtk4-layer-shell
+        pkgs.fontconfig
+        pkgs.freetype
+        pkgs.libxkbcommon
+        pkgs.wayland
+      ];
+      runtimeLibraries = pkgs: [
+        pkgs.libGL
+        pkgs.vulkan-loader
+        pkgs.wayland
       ];
 
-      peckFor = pkgs: pkgs.rustPlatform.buildRustPackage {
+      peckFor = pkgs: (rustPlatform pkgs).buildRustPackage {
         pname = "peck";
         version = "0.1.0";
         src = ./.;
         cargoLock = {
           lockFile = ./Cargo.lock;
         };
-        nativeBuildInputs = nativeBuildInputs pkgs;
+        nativeBuildInputs = nativeBuildInputs pkgs ++ [ pkgs.makeWrapper ];
         buildInputs = buildInputs pkgs;
+        postInstall = ''
+          wrapProgram "$out/bin/peck" \
+            --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath (runtimeLibraries pkgs)}"
+        '';
         meta.mainProgram = "peck";
       };
     in {
@@ -37,16 +58,13 @@
           nativeBuildInputs = nativeBuildInputs pkgs;
           buildInputs = buildInputs pkgs;
           packages = with pkgs; [
-            cargo
-            rustc
-            clippy
-            rustfmt
+            (toolchain pkgs)
             rust-analyzer
             # utilities for inspecting accessibility trees
             accerciser
             at-spi2-core
           ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (buildInputs pkgs);
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (buildInputs pkgs ++ runtimeLibraries pkgs);
         };
       });
 
@@ -55,14 +73,14 @@
 
         clippy = (peckFor pkgs).overrideAttrs (old: {
           pname = "${old.pname}-clippy";
-          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
           buildPhase = "cargo clippy --all-targets -- --deny warnings";
           installPhase = "touch $out";
+          postInstall = "";
           doCheck = false;
         });
 
         fmt = pkgs.runCommand "peck-fmt"
-          { nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ]; } ''
+          { nativeBuildInputs = [ (toolchain pkgs) ]; } ''
           cd ${./.}
           cargo fmt --check
           touch $out

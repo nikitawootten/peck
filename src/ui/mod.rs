@@ -1,11 +1,17 @@
-pub mod hints_window;
-pub mod panel;
+mod hints_window;
+mod panel;
+mod results;
 
 use std::future::Future;
 
 use anyhow::{anyhow, Context, Result};
-use gtk::glib;
-use gtk::prelude::*;
+use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+use gpui::{
+    point, px, size, AsyncApp, Bounds, Entity, QuitMode, Render, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, WindowingModes,
+};
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::compositor::WindowGeometry;
@@ -24,7 +30,6 @@ enum UiRequest {
         hints: Vec<Hint>,
         reply: oneshot::Sender<Result<Option<Hint>>>,
     },
-    /// Run a full panel interaction (hints overlay + panel window).
     Panel {
         geom: WindowGeometry,
         hints: Vec<Hint>,
@@ -77,62 +82,55 @@ impl UiHandle {
     }
 }
 
-/// Initialise GTK on the current thread, run `work` on a tokio worker thread,
-/// and pump the GLib main loop until the work completes.
+/// Run the GPUI event loop on the main thread and the session on a Tokio worker.
 pub fn run<F, Fut>(work: F) -> Result<()>
 where
     F: FnOnce(UiHandle) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>>,
 {
-    // Keep peck's own windows out of the AT-SPI tree it scrapes.
-    std::env::set_var("GTK_A11Y", "none");
-    if std::env::var_os("GSK_RENDERER").is_none() {
-        std::env::set_var("GSK_RENDERER", "cairo");
-    }
-    gtk::init().context("failed to initialise GTK (is a Wayland session running?)")?;
-
-    let (tx, rx) = mpsc::unbounded_channel::<UiRequest>();
-    let main_loop = glib::MainLoop::new(None, false);
-
+    let app = gpui_platform::linux(WindowingModes::WAYLAND).with_quit_mode(QuitMode::Explicit);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (worker_done, done) = oneshot::channel::<()>();
+    let (shutdown, stop) = oneshot::channel::<()>();
     let worker = std::thread::Builder::new()
         .name("peck-worker".into())
-        .spawn({
-            let main_loop = main_loop.clone();
-            move || {
-                // Quit the GLib loop when the work finishes — and also on
-                // panic, so the process never hangs with a dead worker.
-                struct Quit(glib::MainLoop);
-                impl Drop for Quit {
-                    fn drop(&mut self) {
-                        self.0.quit();
+        .spawn(move || {
+            let _done = worker_done;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("failed to build the Tokio runtime")?
+                .block_on(async {
+                    tokio::select! {
+                        result = work(UiHandle { tx }) => result,
+                        _ = stop => Err(anyhow!("GPUI event loop stopped before the worker exited")),
                     }
-                }
-                let _quit = Quit(main_loop);
-
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .context("failed to build the tokio runtime")?;
-                rt.block_on(work(UiHandle { tx }))
-            }
+                })
         })
         .context("failed to spawn the worker thread")?;
 
-    glib::spawn_future_local(serve(rx));
-    main_loop.run();
+    app.run(|cx| {
+        gpui_component::init(cx);
+        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+        cx.spawn(async move |cx| {
+            let _ = done.await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+        cx.spawn(async move |cx| serve(cx, rx).await).detach();
+    });
 
+    let _ = shutdown.send(());
     worker
         .join()
         .map_err(|_| anyhow!("worker thread panicked"))?
 }
 
-/// Service UI requests on the GTK thread, one at a time (the daemon already
-/// refuses overlapping activations).
-async fn serve(mut rx: mpsc::UnboundedReceiver<UiRequest>) {
+async fn serve(cx: &mut AsyncApp, mut rx: mpsc::UnboundedReceiver<UiRequest>) {
     while let Some(request) = rx.recv().await {
         match request {
             UiRequest::SelectHint { geom, hints, reply } => {
-                let result = hints_window::select(&geom, hints).await;
+                let result = hints_window::select(cx, &geom, hints).await;
                 let _ = reply.send(result);
             }
             UiRequest::Panel {
@@ -141,21 +139,76 @@ async fn serve(mut rx: mpsc::UnboundedReceiver<UiRequest>) {
                 refetch,
                 reply,
             } => {
-                let result = panel::run(&geom, hints, refetch).await;
+                let result = panel::run(cx, &geom, hints, refetch).await;
                 let _ = reply.send(result);
             }
         }
     }
 }
 
-/// Make a window click-through: pointer events pass to the surface beneath.
-/// Keyboard interactivity is a separate layer-shell property and is unaffected.
-pub(crate) fn click_through(window: &gtk::Window) {
-    window.connect_realize(|w| {
-        if let Some(surface) = w.surface() {
-            surface.set_input_region(Some(&gtk::cairo::Region::create()));
-        }
-    });
+async fn open_overlay<V: Render + 'static>(
+    cx: &mut AsyncApp,
+    geom: &WindowGeometry,
+    namespace: &str,
+    build: impl FnOnce(&mut Window, &mut gpui::App) -> Entity<V> + 'static,
+) -> Result<WindowHandle<V>> {
+    // GPUI 0.3.0 hashes the advertised Wayland connector in PlatformDisplay::uuid.
+    let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, geom.output_name.as_bytes());
+    let (width, height) = geom.output_logical_size;
+    cx.update(|cx| -> Result<_> {
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|display| display.uuid().ok() == Some(uuid))
+            .with_context(|| format!("GPUI display for {} is unavailable", geom.output_name))?;
+        Ok(cx.open_window(
+            WindowOptions {
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                display_id: Some(display.id()),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(width as f32), px(height as f32)),
+                ))),
+                window_background: WindowBackgroundAppearance::Transparent,
+                kind: WindowKind::LayerShell(LayerShellOptions {
+                    namespace: namespace.into(),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::all(),
+                    exclusive_zone: Some(px(-1.)),
+                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_input_region(Some(&[]));
+                build(window, cx)
+            },
+        ))
+    })?
+    .await
+}
+
+fn close_overlay<V: Render + 'static>(cx: &mut AsyncApp, handle: WindowHandle<V>) -> Result<()> {
+    cx.update(|cx| {
+        let display = handle.update(cx, |_, window, _| {
+            let display = window.display_handle().map(|handle| handle.as_raw());
+            window.remove_window();
+            display
+        })??;
+        let RawDisplayHandle::Wayland(display) = display else {
+            return Err(anyhow!("Peck overlay has no Wayland display"));
+        };
+
+        let backend = unsafe {
+            wayland_backend::client::Backend::from_foreign_display(display.display.as_ptr().cast())
+        };
+        wayland_client::Connection::from_backend(backend)
+            .roundtrip()
+            .context("failed to synchronize overlay removal with Wayland")?;
+        Ok(())
+    })
 }
 
 /// Intersection area of two `(x, y, w, h)` logical-px rects.
@@ -166,24 +219,5 @@ pub(crate) fn overlap_area(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> 
         w * h
     } else {
         0.0
-    }
-}
-
-/// Install peck's CSS once per process.
-pub(crate) fn ensure_css() {
-    thread_local! {
-        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if DONE.with(|d| d.replace(true)) {
-        return;
-    }
-    let css = gtk::CssProvider::new();
-    css.load_from_string(include_str!("style.css"));
-    if let Some(display) = gtk::gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
     }
 }
