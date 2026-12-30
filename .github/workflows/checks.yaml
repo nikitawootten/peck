@@ -5,14 +5,46 @@ on:
 permissions:
   contents: read
 jobs:
-  lints:
+  checks:
     name: Checks
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v6
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v4
+        uses: DeterminateSystems/nix-installer-action@v23
       - name: Setup cache
         uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Run checks
-        run: nix flake check
+        run: |
+          nix flake check --no-build
+          nix build --no-link .#checks.x86_64-linux.{build,clippy,fmt}
+
+  vm:
+    needs: checks
+    name: ${{ matrix.compositor }} VM test
+    strategy:
+      fail-fast: false
+      matrix:
+        compositor: [niri, umbriel]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Enable KVM
+        # via https://jnsgr.uk/2024/02/nixos-vms-in-github-actions/#kvm-for-github-actions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v23
+      - name: Setup cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Run VM test
+        run: nix build -L .#checks.x86_64-linux.${{ matrix.compositor }}
+      - name: Attach screenshot artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: peck-panel-${{ matrix.compositor }}
+          path: result/peck-panel.png
+          if-no-files-found: error

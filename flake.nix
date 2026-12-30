@@ -36,7 +36,15 @@
       peckFor = pkgs: (rustPlatform pkgs).buildRustPackage {
         pname = "peck";
         version = "0.1.0";
-        src = ./.;
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./src
+            ./Cargo.toml
+            ./Cargo.lock
+            ./rust-toolchain.toml
+          ];
+        };
         cargoLock = {
           lockFile = ./Cargo.lock;
         };
@@ -70,6 +78,8 @@
 
       checks = forAllSystems ({ pkgs, ... }: {
         build = peckFor pkgs;
+        niri = import ./tests/niri.nix { inherit pkgs; peck = peckFor pkgs; };
+        umbriel = import ./tests/umbriel.nix { inherit pkgs; peck = peckFor pkgs; };
 
         clippy = (peckFor pkgs).overrideAttrs (old: {
           pname = "${old.pname}-clippy";
