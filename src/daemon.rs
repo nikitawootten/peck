@@ -117,6 +117,12 @@ async fn handle(session: &Session, ui: &UiHandle, mut stream: UnixStream) -> Res
         .await
         .context("failed to read activation request")?;
 
+    // A second daemon probes the socket in bind_fresh and closes it without
+    // sending a request. A blank request line still selects the defaults.
+    if request.is_empty() {
+        return Ok(());
+    }
+
     let (mode, style) = parse_request(&request);
 
     match session.activate(ui, mode, style).await {
